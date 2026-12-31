@@ -1,0 +1,31 @@
+{
+  "cssVars": {
+    "theme": {
+      "radius": "14px",
+      "font-sans": "-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif",
+      "font-mono": "'SFMono-Regular', Consolas, 'Liberation Mono', monospace"
+    },
+    "light": {
+      "background": "#f4f7f6",
+      "foreground": "#14201d",
+      "card": "#ffffff",
+      "card-foreground": "#14201d",
+      "popover": "#ffffff",
+      "popover-foreground": "#14201d",
+      "primary": "#21d4a5",
+      "primary-foreground": "#10211c",
+      "secondary": "#e7eeeb",
+      "secondary-foreground": "#24332f",
+      "muted": "#e9efed",
+      "muted-foreground": "#53645e",
+      "accent": "#dff5ed",
+      "accent-foreground": "#12372d",
+      "destructive": "#b42318",
+      "border": "#d6e0dc",
+      "input": "#bdcdc6",
+      "ring": "#087f5b",
+      "success": "#087f5b",
+      "warning": "#925f06"
+    }
+  }
+}

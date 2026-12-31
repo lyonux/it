@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 64 64" role="img" aria-labelledby="title description">
+  <title id="title">it — Infra Tool</title>
+  <desc id="description">it（Infra Tool）项目图标：青绿、蓝紫与紫罗兰渐变几何底稿，中央黑色面板内为普通大写 IT 字标。</desc>
+  <defs>
+    <linearGradient id="idea-a" x1="-.717" x2="24.145" y1="7.619" y2="61.246" gradientUnits="userSpaceOnUse">
+      <stop offset=".1" stop-color="#38E54D"/>
+      <stop offset=".59" stop-color="#00C2A8"/>
+    </linearGradient>
+    <linearGradient id="idea-b" x1="4.222" x2="62.927" y1="60.019" y2="1.313" gradientUnits="userSpaceOnUse">
+      <stop offset=".21" stop-color="#C44DFF"/>
+      <stop offset=".7" stop-color="#4F46E5"/>
+    </linearGradient>
+  </defs>
+
+  <!-- 保留原始几何路径与叠放关系，仅将配色改为青绿、蓝紫和紫罗兰 -->
+  <path fill="#21D4A5" d="m15.948 5.816-11.876.002A4.07 4.07 0 0 0 0 9.891v11.507c0 1.188.52 2.318 1.422 3.092l38.16 32.71c.74.632 1.68.98 2.652.98h11.875a4.073 4.073 0 0 0 4.073-4.073V42.6c0-1.189-.52-2.319-1.422-3.092L18.599 6.797a4.07 4.07 0 0 0-2.651-.98"/>
+  <path fill="url(#idea-a)" d="M14.52 5.816H4.072A4.073 4.073 0 0 0 0 9.89v13.093q0 .289.04.576l5.278 36.944a4.07 4.07 0 0 0 4.032 3.496h15.673a4.073 4.073 0 0 0 4.073-4.074l-.005-18.538c0-.438-.07-.872-.209-1.287l-10.5-31.5a4.07 4.07 0 0 0-3.863-2.785"/>
+  <path fill="url(#idea-b)" d="M59.928 0H25.959a4.07 4.07 0 0 0-3.743 2.468L6.148 39.958a4.1 4.1 0 0 0-.33 1.605v18.364A4.073 4.073 0 0 0 9.891 64h17.966c.805 0 1.591-.238 2.261-.685L62.187 41.91a4.07 4.07 0 0 0 1.811-3.387L64 4.073A4.073 4.073 0 0 0 59.928 0"/>
+
+  <!-- 官方黑色面板，原样保留 -->
+  <path fill="#000000" d="M52 12H12V52H52Z"/>
+
+  <!-- 唯一修改区域：IJ → 普通大写 IT；笔画粗细、字标位置与底部短白线沿用原图 -->
+  <g id="it-mark" fill="#FFFFFF">
+    <!-- 官方 I 的原始路径 -->
+    <path d="M17 29.386H19.979V19.614H17V17H25.839V19.614H22.86V29.386H25.839V32H17Z"/>
+
+    <!-- 普通大写 T：直角横笔与竖笔，不含锤子造型 -->
+    <path d="M27.339 17H37.7V19.614H33.82V32H30.895V19.614H27.339Z"/>
+    <rect x="17" y="44" width="16" height="3"/>
+  </g>
+</svg>

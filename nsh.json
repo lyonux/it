@@ -1,0 +1,17 @@
+{
+  "name": "IT",
+  "id": "cn.lyonux.it",
+  "version": "0.1.0",
+  "icon": {
+    "macos": "icons/it.png",
+    "ios": "icons/it.png",
+    "android": "icons/it.png",
+    "windows": "icons/it.png",
+    "linux": "icons/it.png",
+    "web": "icons/it.png"
+  },
+  "appearance": "light",
+  "theme": "theme.json",
+  "rust": ".",
+  "root": "App"
+}
