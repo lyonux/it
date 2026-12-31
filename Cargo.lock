@@ -2341,7 +2341,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "time",
- "tokio",
  "url",
  "uuid",
  "wasm-bindgen",

@@ -40,8 +40,6 @@ impl HttpClient {
     pub async fn get(&self, url: &str) -> Result<HttpResponse, String> {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let runtime = native_runtime()?;
-            let _entered = runtime.handle().enter();
             let response = self
                 .client
                 .get(url)
@@ -101,7 +99,7 @@ impl HttpClient {
             .map_err(|error| {
                 format!(
                     "请求失败（可能是网络不可用、跨域限制或地址失效）：{}",
-                    error.as_string().unwrap_or_else(|| format!("{error:?}"))
+                    describe_js_error(error)
                 )
             })?
             .dyn_into::<web_sys::Response>()
@@ -141,15 +139,11 @@ impl HttpBody {
             }
             #[cfg(target_arch = "wasm32")]
             {
-                use wasm_bindgen::JsCast;
                 use wasm_bindgen_futures::JsFuture;
 
-                let result = JsFuture::from(self.reader.read()).await.map_err(|error| {
-                    format!(
-                        "读取响应正文失败：{}",
-                        error.as_string().unwrap_or_else(|| format!("{error:?}"))
-                    )
-                })?;
+                let result = JsFuture::from(self.reader.read())
+                    .await
+                    .map_err(|error| format!("读取响应正文失败：{}", describe_js_error(error)))?;
                 let done = js_sys::Reflect::get(&result, &wasm_bindgen::JsValue::from_str("done"))
                     .ok()
                     .and_then(|value| value.as_bool())
@@ -173,22 +167,6 @@ impl HttpBody {
         self.offset = end;
         Ok(Some(chunk))
     }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn native_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
-    static RUNTIME: std::sync::OnceLock<Result<tokio::runtime::Runtime, String>> =
-        std::sync::OnceLock::new();
-    RUNTIME
-        .get_or_init(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .thread_name("it-network")
-                .build()
-                .map_err(|error| format!("无法初始化异步网络运行时：{error}"))
-        })
-        .as_ref()
-        .map_err(Clone::clone)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -217,5 +195,24 @@ impl Drop for AbortGuard {
 impl Drop for HttpBody {
     fn drop(&mut self) {
         self.reader.release_lock();
+    }
+}
+
+/// 浏览器错误留给用户的只有名称与说明：`Debug` 会带上整段脚本堆栈和本地地址。
+#[cfg(target_arch = "wasm32")]
+fn describe_js_error(error: wasm_bindgen::JsValue) -> String {
+    if let Some(text) = error.as_string() {
+        return text;
+    }
+    let field = |name: &str| {
+        js_sys::Reflect::get(&error, &wasm_bindgen::JsValue::from_str(name))
+            .ok()
+            .and_then(|value| value.as_string())
+            .filter(|text| !text.is_empty())
+    };
+    match (field("name"), field("message")) {
+        (Some(name), Some(message)) => format!("{name}: {message}"),
+        (Some(name), None) | (None, Some(name)) => name,
+        (None, None) => "未知错误".to_owned(),
     }
 }

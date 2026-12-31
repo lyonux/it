@@ -1,5 +1,6 @@
 //! 平台生命周期适配。桌面端保持任务；Web 在页面隐藏、离开或回收时按配置处理。
 
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LifecycleEvent {
     Foreground,

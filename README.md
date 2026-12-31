@@ -59,6 +59,9 @@ nsh run
 nsh run --target web
 nsh package --target web
 
+# Linux（GTK 4）；nsh 会以自带的 ld.lld 链接，需要 clang 作为 cc（例如 CC=clang）
+nsh package --target linux
+
 # Android（需要 SDK、NDK、JDK 和设备/模拟器）
 nsh run --target android
 nsh package --target android
@@ -82,11 +85,42 @@ cargo run
 
 ```sh
 cargo fmt --all -- --check
-cargo clippy --all-targets -- -D warnings
-cargo test --all-targets
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked --all-targets --no-fail-fast
 ```
 
-自动化网络测试只使用本地受控服务，不对公共测速节点进行压测。`.github/workflows/verify.yml` 描述五平台构建矩阵；CI 配置存在不代表对应平台已经通过验收，发布前仍需检查真实运行、后台降级、存储重启恢复和图标显示。
+`tests/` 分三层：`src/` 内的单元测试覆盖配置解析、计时口径、状态机、共享令牌桶、快照不可变与存储恢复；`tests/ui.rs` 用 NSH 无头驱动检查首次启动默认值、信息弹层、地址校验和保存按钮状态；`tests/network.rs` 只连接 `127.0.0.1` 的受控 HTTP 服务，覆盖循环下载、最大并发、暂停/继续、失败累计、空响应退避、流量上限、共享带宽、保存/删除确认、重置确认/取消、重启恢复与存储不可用。无头应用的私有数据目录由 `tests/common/mod.rs` 指向临时目录；原生确认弹窗通过测试驱动的 `answer_dialog` 接口应答，而不是视图选择器。
+
+自动化网络测试不对公共测速节点发起请求。`.github/workflows/verify.yml` 描述五平台构建矩阵；CI 配置存在不代表对应平台已经通过验收，发布前仍需检查真实运行、后台降级、存储重启恢复和图标显示。
+
+## 验证状态
+
+以下结果来自 Linux x86_64 主机（ops）上的实际执行，时间 2026-12-31；所有编译、测试、打包均在 `~/2dir/it-infra-tool-20261230/` 下以 `--offline --locked` 完成。
+
+**自动化测试与静态检查（全部通过）**
+
+- `cargo test --locked --all-targets --no-fail-fast`：**34 个测试通过**（21 单元 + 9 网络集成 + 4 无头 UI），0 失败。
+- `cargo clippy --locked --all-targets -- -D warnings`：通过。
+- `cargo fmt --all -- --check`：通过。
+- 锁文件一致性：`--locked` 测试/静态检查通过，运行前后 `Cargo.lock` md5 不变（`1b9381ea…`）。
+
+**已构建并实际运行的平台**
+
+| 平台 | 构建 | 实际运行验证 |
+|---|---|---|
+| Web | ✓ `nsh package --target web`（5.9 MB，零警告） | ✓ 浏览器实测：默认页、地址增删与校验、1 MB 流量上限精确停止、保存/历史/删除、重置确认/取消、IndexedDB 刷新持久化、窄屏无横向溢出、键盘操作（Tab/Enter/Esc/Space/方向键）、失败提示无 JS 堆栈泄漏 |
+| Linux | ✓ `nsh package --target linux`（GTK 4，需 `CC=clang`） | ✓ Xvfb 下启动截图，窗口 960×860，首次启动无存储错误 |
+| Android | ✓ `nsh package --target android`（arm64-v8a + armeabi-v7a） | 仅构建，APK 图标已核对；未在设备/模拟器上运行 |
+
+**未验证项**
+
+- macOS / Windows / iOS：当前环境无法构建，CI 矩阵已配置但未触发。
+- Android 运行时行为（后台降级、生命周期、存储重启恢复）。
+- 内置测速地址（Cloudflare Speed / Cachefly）的真实公网测速：当前网络环境无法访问这两个节点，仅能验证失败状态与提示文案；真实测速需在可达网络下复测。
+
+**已知小问题**
+
+- NSH 生成的 Web `index.html` 为 `<html lang="en">`，与中文 UI 不符；NSH Rust API 未暴露 `lang` 配置（`<Head lang>` 为 TSX 专属），暂无法通过纯 Rust 修改。
 
 ## 平台边界
 

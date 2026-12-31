@@ -31,10 +31,6 @@ impl RunStatus {
             Self::Idle | Self::LimitReached | Self::Failed => "开始",
         }
     }
-
-    pub fn is_running(self) -> bool {
-        self == Self::Running
-    }
 }
 
 #[derive(Debug, Default)]

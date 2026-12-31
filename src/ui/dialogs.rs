@@ -161,12 +161,9 @@ fn add_address_dialog(controller: AppController) -> impl IntoElement {
             .child(
                 input()
                     .value(name)
-                    .on_change({
-                        let name = name.clone();
-                        move |value: &str| {
-                            name_error.set(None);
-                            name.set(value.to_owned());
-                        }
+                    .on_change(move |value: &str| {
+                        name_error.set(None);
+                        name.set(value.to_owned());
                     })
                     .placeholder("例如：内网测速节点")
                     .label("地址名称")
@@ -189,12 +186,9 @@ fn add_address_dialog(controller: AppController) -> impl IntoElement {
             .child(
                 input()
                     .value(url)
-                    .on_change({
-                        let url = url.clone();
-                        move |value: &str| {
-                            url_error.set(None);
-                            url.set(value.to_owned());
-                        }
+                    .on_change(move |value: &str| {
+                        url_error.set(None);
+                        url.set(value.to_owned());
                     })
                     .placeholder("https://example.com/download")
                     .label("测速 URL")

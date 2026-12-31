@@ -12,6 +12,11 @@
   },
   "appearance": "light",
   "theme": "theme.json",
+  "window": {
+    "title": "IT",
+    "defaultSize": { "width": 960, "height": 860 },
+    "minSize": { "width": 360, "height": 520 }
+  },
   "rust": ".",
   "root": "App"
 }

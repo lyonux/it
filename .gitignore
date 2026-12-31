@@ -27,6 +27,9 @@ rustc-ice-*.txt
 .workbuddy
 .nsh/
 
+# Macos files
+.DS_Store
+
 # Other
 REQUIREMENTS.md
 *.miora

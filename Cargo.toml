@@ -24,7 +24,6 @@ web-time = "=1.1.0"
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 redb = "=5.0.1"
 reqwest = { version = "=0.13.6", default-features = false, features = ["stream", "rustls"] }
-tokio = { version = "1", features = ["rt-multi-thread", "time"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 js-sys = "0.3"

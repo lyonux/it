@@ -110,7 +110,7 @@ fn address_editor(controller: AppController) -> impl IntoElement {
                                     }
                                 }
                             })
-                            .disabled(disabled.clone())
+                            .disabled(disabled)
                             .accessibility_label("测速地址")
                             .flex_1()
                             .popup_style(|s| {
@@ -312,7 +312,7 @@ fn traffic_editor(controller: AppController) -> impl IntoElement {
                         controller.update_config(|config| config.total_traffic.enabled = enabled);
                     }
                 },
-                disabled.clone(),
+                disabled,
             ))
             .child(when(
                 {
@@ -370,7 +370,7 @@ fn traffic_editor(controller: AppController) -> impl IntoElement {
                                     .border_color(move || theme().input)
                                     .bg(move || theme().background),
                             )
-                            .child(data_unit_select(controller.clone(), disabled.clone()))
+                            .child(data_unit_select(controller.clone(), disabled))
                     }
                 },
             ))
@@ -414,7 +414,7 @@ fn bandwidth_editor(controller: AppController) -> impl IntoElement {
                         controller.update_config(|config| config.bandwidth.enabled = enabled);
                     }
                 },
-                disabled.clone(),
+                disabled,
             ))
             .child(when(
                 {
@@ -471,7 +471,7 @@ fn bandwidth_editor(controller: AppController) -> impl IntoElement {
                                     .border_color(move || theme().input)
                                     .bg(move || theme().background),
                             )
-                            .child(rate_unit_select(controller.clone(), disabled.clone()))
+                            .child(rate_unit_select(controller.clone(), disabled))
                     }
                 },
             ))

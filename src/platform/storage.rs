@@ -172,14 +172,27 @@ mod platform {
             Database::create(&self.path).map_err(|error| format!("无法打开本地数据库：{error}"))
         }
 
+        /// Reads the table of a store nothing was written to yet as empty:
+        /// redb only makes it with the first write.
+        fn read_table(
+            &self,
+            transaction: &redb::ReadTransaction,
+        ) -> Result<Option<redb::ReadOnlyTable<&'static str, &'static str>>, String> {
+            match transaction.open_table(TABLE) {
+                Ok(table) => Ok(Some(table)),
+                Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
+                Err(error) => Err(format!("无法打开本地数据表：{error}")),
+            }
+        }
+
         fn get(&self, key: &str) -> Result<Option<String>, String> {
             let database = self.open()?;
             let transaction = database
                 .begin_read()
                 .map_err(|error| format!("无法读取本地配置：{error}"))?;
-            let table = transaction
-                .open_table(TABLE)
-                .map_err(|error| format!("无法打开本地数据表：{error}"))?;
+            let Some(table) = self.read_table(&transaction)? else {
+                return Ok(None);
+            };
             table
                 .get(key)
                 .map(|value| value.map(|value| value.value().to_owned()))
@@ -227,9 +240,9 @@ mod platform {
             let transaction = database
                 .begin_read()
                 .map_err(|error| format!("无法读取测速记录：{error}"))?;
-            let table = transaction
-                .open_table(TABLE)
-                .map_err(|error| format!("无法打开本地数据表：{error}"))?;
+            let Some(table) = self.read_table(&transaction)? else {
+                return Ok(Vec::new());
+            };
             let mut values = Vec::new();
             let rows = table
                 .iter()
@@ -295,6 +308,16 @@ mod platform {
         }
 
         #[test]
+        fn a_store_nothing_was_written_to_reads_as_empty() {
+            let (_directory, store) = test_store();
+            // A first launch must not report a missing table as a failure.
+            assert_eq!(store.get(CONFIG_KEY).unwrap(), None);
+            assert_eq!(store.record_values().unwrap(), Vec::<String>::new());
+            store.put(CONFIG_KEY, "{}".to_owned()).unwrap();
+            assert_eq!(store.get(CONFIG_KEY).unwrap(), Some("{}".to_owned()));
+        }
+
+        #[test]
         fn writes_are_durable_after_reopening() {
             let (_directory, store) = test_store();
             let record = record();
@@ -341,7 +364,7 @@ mod platform {
 
 #[cfg(target_arch = "wasm32")]
 mod platform {
-    use rexie::{ObjectStore, Rexie, TransactionMode};
+    use rexie::{KeyRange, ObjectStore, Rexie, TransactionMode};
     use wasm_bindgen::JsValue;
 
     use super::*;
@@ -418,23 +441,23 @@ mod platform {
         let store = transaction
             .store(STORE)
             .map_err(|error| format!("无法打开站点数据表：{error}"))?;
-        let keys = store
-            .get_all_keys(None, None)
+        // One request for every record: a browser commits an IndexedDB
+        // transaction once one of its requests is answered and the app goes
+        // on awaiting, so a second request on it fails.
+        let range = KeyRange::bound(
+            &JsValue::from_str(RECORD_PREFIX),
+            &JsValue::from_str(&format!("{RECORD_PREFIX}\u{10FFFF}")),
+            Some(false),
+            Some(false),
+        )
+        .map_err(|error| format!("无法确定记录范围：{error}"))?;
+        let values = store
+            .get_all(Some(range), None)
             .await
-            .map_err(|error| format!("遍历站点记录失败：{error}"))?;
-        let mut values = Vec::new();
-        for key in keys.into_iter().filter_map(|key| key.as_string()) {
-            if key.starts_with(RECORD_PREFIX) {
-                if let Some(value) = store
-                    .get(JsValue::from_str(&key))
-                    .await
-                    .map_err(|error| format!("读取站点记录失败：{error}"))?
-                    .and_then(|value| value.as_string())
-                {
-                    values.push(value);
-                }
-            }
-        }
-        Ok(values)
+            .map_err(|error| format!("读取站点记录失败：{error}"))?;
+        Ok(values
+            .into_iter()
+            .filter_map(|value| value.as_string())
+            .collect())
     }
 }

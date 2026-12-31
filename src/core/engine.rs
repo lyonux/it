@@ -396,11 +396,11 @@ impl Permit {
             let _ = shared.session.stats.stop(now);
             return Commit::Stopped;
         }
-        if let Ok(Some(limit)) = shared.config.total_traffic.as_bytes() {
-            if shared.session.stats.bytes() >= limit {
-                let _ = shared.session.reach_limit(now);
-                return Commit::Stopped;
-            }
+        if let Ok(Some(limit)) = shared.config.total_traffic.as_bytes()
+            && shared.session.stats.bytes() >= limit
+        {
+            let _ = shared.session.reach_limit(now);
+            return Commit::Stopped;
         }
         Commit::Continue
     }
@@ -438,11 +438,13 @@ mod tests {
             shared.session.stats.add_bytes(100, now).unwrap();
             shared.session.pause(now + Duration::from_secs(1)).unwrap();
         }
-        let mut config = AppConfig::default();
-        config.total_traffic = TrafficLimit {
-            enabled: true,
-            value: "0.01".to_owned(),
-            unit: DataUnit::KB,
+        let config = AppConfig {
+            total_traffic: TrafficLimit {
+                enabled: true,
+                value: "0.01".to_owned(),
+                unit: DataUnit::KB,
+            },
+            ..AppConfig::default()
         };
         assert!(engine.start(config).is_err());
         assert_eq!(engine.snapshot().status, RunStatus::LimitReached);
