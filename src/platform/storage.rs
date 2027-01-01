@@ -151,13 +151,21 @@ pub async fn delete_record(id: &str) -> Result<(), String> {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod platform {
-    use std::path::PathBuf;
+    use std::{path::PathBuf, sync::Mutex};
 
     use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 
     use super::*;
 
     const TABLE: TableDefinition<&str, &str> = TableDefinition::new("entries");
+    static REDB_IO_LOCK: Mutex<()> = Mutex::new(());
+
+    fn serialized<T>(operation: impl FnOnce() -> T) -> T {
+        let _guard = REDB_IO_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        operation()
+    }
 
     struct NativeStore {
         path: PathBuf,
@@ -266,25 +274,42 @@ mod platform {
     }
 
     pub async fn get(key: &str) -> Result<Option<String>, String> {
-        store()?.get(key)
+        let store = store()?;
+        let key = key.to_owned();
+        nsh_core::element::blocking(move || serialized(|| store.get(&key)))
+            .await
+            .map_err(|error| format!("本地读取任务失败：{error}"))?
     }
 
     pub async fn put(key: &str, value: String) -> Result<(), String> {
-        store()?.put(key, value)
+        let store = store()?;
+        let key = key.to_owned();
+        nsh_core::element::blocking(move || serialized(|| store.put(&key, value)))
+            .await
+            .map_err(|error| format!("本地写入任务失败：{error}"))?
     }
 
     pub async fn remove(key: &str) -> Result<(), String> {
-        store()?.remove(key)
+        let store = store()?;
+        let key = key.to_owned();
+        nsh_core::element::blocking(move || serialized(|| store.remove(&key)))
+            .await
+            .map_err(|error| format!("本地删除任务失败：{error}"))?
     }
 
     pub async fn record_values() -> Result<Vec<String>, String> {
-        store()?.record_values()
+        let store = store()?;
+        nsh_core::element::blocking(move || serialized(|| store.record_values()))
+            .await
+            .map_err(|error| format!("本地记录读取任务失败：{error}"))?
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
-        use crate::core::{records::SpeedRecord, state::RunStatus, stats::StatsSnapshot};
+        use crate::core::{
+            records::SpeedRecord, speed::SpeedSample, state::RunStatus, stats::StatsSnapshot,
+        };
 
         fn test_store() -> (tempfile::TempDir, NativeStore) {
             let directory = tempfile::tempdir().unwrap();
@@ -304,6 +329,11 @@ mod platform {
                     average_bits_per_second: 800,
                 },
                 RunStatus::Paused,
+                vec![SpeedSample {
+                    recorded_at_unix_ms: 123,
+                    active_ms: 1_000,
+                    bytes_per_second: 100,
+                }],
             )
         }
 

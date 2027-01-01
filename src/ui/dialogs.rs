@@ -5,6 +5,7 @@ use crate::{
     core::config::validate_address,
     ui::{
         controller::{AppController, DialogState},
+        selection::selection_dialog,
         theme::{action_button, caption, section_title},
     },
 };
@@ -39,6 +40,16 @@ pub fn dialogs(controller: AppController) -> impl IntoElement {
             {
                 let controller = controller.clone();
                 move || add_address_dialog(controller.clone())
+            },
+        ))
+        .child(when(
+            {
+                let controller = controller.clone();
+                move || matches!(controller.dialog.get(), DialogState::Selection(_))
+            },
+            {
+                let controller = controller.clone();
+                move || selection_dialog(controller.clone())
             },
         ))
 }
@@ -252,7 +263,12 @@ fn add_address_dialog(controller: AppController) -> impl IntoElement {
     )
 }
 
-fn modal(controller: AppController, title: String, content: impl IntoElement) -> impl IntoElement {
+/// 所有弹层共用的模态容器：遮罩、Escape 和系统返回都只关闭弹层，不改任何值。
+pub(crate) fn modal(
+    controller: AppController,
+    title: String,
+    content: impl IntoElement,
+) -> impl IntoElement {
     dialog()
         .animation(ModalAnimation::Fade)
         .label(title.clone())

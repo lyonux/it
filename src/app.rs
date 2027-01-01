@@ -1,10 +1,11 @@
-use nsh_base::{SelectItem, button, select, theme};
+use nsh_base::{button, theme};
 use nsh_core::{element::desktop::window as app_window, prelude::*};
 
 use crate::ui::{
-    controller::{AppController, DialogState},
+    controller::{AppController, DialogState, SelectionKind},
     dialogs::dialogs,
     network_panel::network_panel,
+    selection::selection_trigger,
 };
 
 #[component]
@@ -35,21 +36,19 @@ fn top_bar(controller: AppController) -> impl IntoElement {
         .border_b_1()
         .border_color(move || theme().border)
         .bg(move || theme().card)
-        .child(
-            view().w(px(112.0)).child(
-                select()
-                    .items(vec![SelectItem::new("network", "网络面板")])
-                    .value(Some(SharedString::from("network")))
-                    .accessibility_label("功能列表")
-                    .trigger(
-                        view()
-                            .h_10()
-                            .px_2()
-                            .rounded_lg()
-                            .child(text("网络面板").text_sm().font_weight(FontWeight::MEDIUM)),
-                    ),
-            ),
-        )
+        .child(view().w(px(112.0)).child(selection_trigger(
+            || "网络面板".to_owned(),
+            "功能列表",
+            || false,
+            {
+                let controller = controller.clone();
+                move || {
+                    controller
+                        .dialog
+                        .set(DialogState::Selection(SelectionKind::Function))
+                }
+            },
+        )))
         .child(
             view().flex_1().items_center().child(
                 button()

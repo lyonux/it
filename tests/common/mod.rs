@@ -10,6 +10,12 @@ use std::{
 use nsh_engine::{EngineConfig, Root};
 use nsh_testing::{DialogAnswer, Headless};
 
+/// The round control is an icon button: tests name it by its accessibility
+/// label, which tells the action a press performs.
+pub const START: &str = "label:开始测速";
+pub const PAUSE: &str = "label:暂停测速";
+pub const RESUME: &str = "label:继续测速";
+
 /// A headless IT app with a private data directory of its own, so config and
 /// records go through the real store, as on a device.
 pub struct TestApp {
@@ -99,4 +105,26 @@ pub fn wait_enabled(app: &mut Headless, selector: &str) {
         "{selector} stayed disabled; on screen: {:?}",
         app.screen().texts()
     );
+}
+
+/// Waits for the first frame, then until the app finished reading its
+/// config and records. Without the first frame "gone" would hold at once,
+/// before anything was ever shown.
+pub fn wait_loaded(app: &mut Headless) {
+    app.wait_for(START).unwrap();
+    app.wait_for_gone("text:正在读取本地配置与测速记录…", Duration::from_secs(5))
+        .unwrap();
+}
+
+/// Starts a round and waits for the control to offer pausing.
+pub fn start_round(app: &mut Headless) {
+    wait_enabled(app, START);
+    app.press(START).unwrap();
+    app.wait_for(PAUSE).unwrap();
+}
+
+/// Pauses the running round and waits for the control to offer resuming.
+pub fn pause_round(app: &mut Headless) {
+    app.press(PAUSE).unwrap();
+    app.wait_for(RESUME).unwrap();
 }

@@ -1,7 +1,10 @@
 use serde::{Deserialize, Serialize};
 use web_time::Instant;
 
-use crate::core::stats::{SessionStats, StatsSnapshot};
+use crate::core::{
+    speed::{SpeedSampler, SpeedSnapshot},
+    stats::{SessionStats, StatsSnapshot},
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RunStatus {
@@ -24,11 +27,12 @@ impl RunStatus {
         }
     }
 
+    /// 圆形控制按钮的无障碍名称：说明点击后会执行的操作。
     pub fn action_label(self) -> &'static str {
         match self {
-            Self::Running => "暂停",
-            Self::Paused => "继续",
-            Self::Idle | Self::LimitReached | Self::Failed => "开始",
+            Self::Running => "暂停测速",
+            Self::Paused => "继续测速",
+            Self::Idle | Self::LimitReached | Self::Failed => "开始测速",
         }
     }
 }
@@ -37,6 +41,7 @@ impl RunStatus {
 pub struct SpeedSession {
     pub status: RunStatus,
     pub stats: SessionStats,
+    pub speed: SpeedSampler,
     pub error: Option<String>,
 }
 
@@ -45,11 +50,36 @@ impl SpeedSession {
         self.status = RunStatus::Running;
         self.error = None;
         self.stats.start(now);
+        let stats = self.stats.snapshot(now);
+        self.speed.start(stats.bytes, stats.active_ms);
+    }
+
+    pub fn sample(&mut self, now: Instant) {
+        if self.status == RunStatus::Running {
+            self.sample_current(now);
+        }
+    }
+
+    /// 保存记录前结算：运行中先按常规结算当前窗口；曲线仍为空时，已经发生的
+    /// 零头也成点，有了有效数据就能保存。
+    pub fn sample_for_save(&mut self, now: Instant) {
+        if self.status == RunStatus::Running {
+            self.sample_current(now);
+        }
+        if self.speed.is_empty() {
+            let stats = self.stats.snapshot(now);
+            self.speed.sample_scraps(
+                stats.bytes,
+                stats.active_ms,
+                nsh_core::time::unix_ms() as i64,
+            );
+        }
     }
 
     pub fn pause(&mut self, now: Instant) -> Result<(), String> {
         if self.status == RunStatus::Running {
             self.stats.stop(now)?;
+            self.sample_current(now);
             self.status = RunStatus::Paused;
         }
         Ok(())
@@ -58,6 +88,7 @@ impl SpeedSession {
     pub fn fail(&mut self, now: Instant, reason: String) -> Result<(), String> {
         if self.status == RunStatus::Running {
             self.stats.stop(now)?;
+            self.sample_current(now);
         }
         self.status = RunStatus::Failed;
         self.error = Some(reason);
@@ -67,6 +98,7 @@ impl SpeedSession {
     pub fn reach_limit(&mut self, now: Instant) -> Result<(), String> {
         if self.status == RunStatus::Running {
             self.stats.stop(now)?;
+            self.sample_current(now);
         }
         self.status = RunStatus::LimitReached;
         self.error = None;
@@ -79,6 +111,19 @@ impl SpeedSession {
 
     pub fn snapshot(&self, now: Instant) -> StatsSnapshot {
         self.stats.snapshot(now)
+    }
+
+    pub fn speed_snapshot(&self) -> SpeedSnapshot {
+        self.speed.snapshot()
+    }
+
+    fn sample_current(&mut self, now: Instant) {
+        let stats = self.stats.snapshot(now);
+        self.speed.sample(
+            stats.bytes,
+            stats.active_ms,
+            nsh_core::time::unix_ms() as i64,
+        );
     }
 }
 

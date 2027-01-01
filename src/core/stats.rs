@@ -8,6 +8,15 @@ pub struct StatsSnapshot {
     pub average_bits_per_second: u64,
 }
 
+impl StatsSnapshot {
+    pub fn average_bytes_per_second(&self) -> Option<u64> {
+        (self.active_ms > 0).then(|| {
+            ((u128::from(self.bytes) * 1_000) / u128::from(self.active_ms))
+                .min(u128::from(u64::MAX)) as u64
+        })
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct SessionStats {
     bytes: u64,
@@ -96,22 +105,11 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
-pub fn format_rate(bits_per_second: u64) -> String {
-    const UNITS: [&str; 4] = ["bit/s", "Kbit/s", "Mbit/s", "Gbit/s"];
-    if bits_per_second == 0 {
-        return "-".to_owned();
-    }
-    let mut value = bits_per_second as f64;
-    let mut unit = 0;
-    while value >= 1000.0 && unit < UNITS.len() - 1 {
-        value /= 1000.0;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{bits_per_second} bit/s")
-    } else {
-        format!("{value:.2} {}", UNITS[unit])
-    }
+pub fn format_mb_per_second(bytes_per_second: Option<u64>) -> String {
+    bytes_per_second.map_or_else(
+        || "-".to_owned(),
+        |value| format!("{:.2} MB/s", value as f64 / 1_000_000.0),
+    )
 }
 
 pub fn format_duration(active_ms: u64) -> String {
@@ -163,10 +161,24 @@ mod tests {
     }
 
     #[test]
-    fn formats_binary_bytes_and_decimal_rates() {
+    fn formats_cumulative_bytes() {
         assert_eq!(format_bytes(0), "-");
         assert_eq!(format_bytes(1536), "1.50 KB");
-        assert_eq!(format_rate(2_250_000), "2.25 Mbit/s");
-        assert_eq!(format_rate(0), "-");
+    }
+
+    #[test]
+    fn formats_mb_per_second_and_computes_average_from_active_time() {
+        let snapshot = StatsSnapshot {
+            bytes: 2_500_000,
+            active_ms: 2_000,
+            average_bits_per_second: 10_000_000,
+        };
+        assert_eq!(snapshot.average_bytes_per_second(), Some(1_250_000));
+        assert_eq!(
+            format_mb_per_second(snapshot.average_bytes_per_second()),
+            "1.25 MB/s"
+        );
+        assert_eq!(format_mb_per_second(Some(0)), "0.00 MB/s");
+        assert_eq!(format_mb_per_second(None), "-");
     }
 }
