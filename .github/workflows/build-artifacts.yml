@@ -25,35 +25,54 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - uses: native-shell/setup-nsh@v1
+        with:
+          version: v0.12.0
+      - name: Install WebAssembly and describe-phase dependencies
+        run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev clang llvm
       - name: Install Rust 1.101.0 with wasm32 target
         run: rustup toolchain install 1.101.0 --profile minimal --target wasm32-unknown-unknown && rustup default 1.101.0
-      - name: Install NSH CLI 0.12.0
-        run: cargo install nsh-cli --version =0.12.0 --locked
-      - name: Install WebAssembly system tools
-        run: sudo apt-get update && sudo apt-get install -y clang llvm
       - name: Package Web (build check)
         run: |
           set -o pipefail
-          CC=clang CXX=clang++ RUSTUP_TOOLCHAIN=1.101.0 nsh package -v --target web 2>&1 | tee package-web.log
+          CC=clang CXX=clang++ nsh package -v --target web 2>&1 | tee package-web.log
       - name: Publish failure details
         if: failure()
         run: |
           log="package-web.log"
+          clean_log() {
+            tr '\r' '\n' < "$1" 2>/dev/null \
+              | LC_ALL=C tr -d '\000-\010\013\014\016-\037' \
+              | grep -v '^[[:space:]]*$' \
+              | tail -n 500 || true
+          }
           {
             echo "## Web 打包失败详情"
             echo ""
             echo "```"
-            tail -n 80 "$log" 2>/dev/null || true
+            clean_log "$log" | tail -n 80
             echo "```"
-          } >> "$GITHUB_STEP_SUMMARY"
-          picked=$(tail -n 200 "$log" 2>/dev/null | tr -d '\r' | grep -iE 'error|failed' | tail -n 6 || true)
+          } >> "$GITHUB_STEP_SUMMARY" || true
+          picked=$(clean_log "$log" | grep -iE 'error|failed|fatal|exception' | tail -n 5 || true)
           if [ -z "$picked" ]; then
-            picked=$(tail -n 200 "$log" 2>/dev/null | tr -d '\r' | grep -v '^[[:space:]]*$' | tail -n 6 || true)
+            picked=$(clean_log "$log" | tail -n 5 || true)
           fi
           if [ -n "$picked" ]; then
-            printf '%s\n' "$picked" | cut -c1-380 | while IFS= read -r line; do printf '::error::%s\n' "$line"; done
+            printf '%s\n' "$picked" | while IFS= read -r line; do printf '::error::%s\n' "${line:0:900}"; done
           fi
-          printf '::error::ctx rustc=%s | nsh=%s | targets=%s\n' "$(rustc --version 2>&1)" "$(nsh --version 2>&1)" "$(rustup target list --installed 2>&1 | tr '\n' ';')"
+          if [ -f "$log" ]; then dbg="exists lines=$(grep -c '' "$log" 2>/dev/null || echo 0)"; else dbg="MISSING"; fi
+          printf '::error::[dbg web] log=%s picked_len=%s\n' "$dbg" "${#picked}"
+          rv=$(rustc --version 2>&1 | tr '\r\n' '  ')
+          nv=$(nsh --version 2>&1 | tr '\r\n' '  ')
+          tv=$(rustup target list --installed 2>&1 | tr '\r\n' '  ')
+          printf '::error::ctx rustc=%s | nsh=%s | targets=%s\n' "$rv" "$nv" "$tv"
+      - name: Upload failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-web
+          path: package-web.log
+          if-no-files-found: ignore
       - name: Verify Web artifact
         run: |
           set -euo pipefail
@@ -110,20 +129,35 @@ jobs:
         if: failure()
         run: |
           log="package-linux.log"
+          clean_log() {
+            tr '\r' '\n' < "$1" 2>/dev/null \
+              | LC_ALL=C tr -d '\000-\010\013\014\016-\037' \
+              | grep -v '^[[:space:]]*$' \
+              | tail -n 500 || true
+          }
           {
             echo "## Linux 打包失败详情"
             echo ""
             echo "```"
-            tail -n 80 "$log" 2>/dev/null || true
+            clean_log "$log" | tail -n 80
             echo "```"
-          } >> "$GITHUB_STEP_SUMMARY"
-          picked=$(tail -n 200 "$log" 2>/dev/null | tr -d '\r' | grep -iE 'error|failed' | tail -n 6 || true)
+          } >> "$GITHUB_STEP_SUMMARY" || true
+          picked=$(clean_log "$log" | grep -iE 'error|failed|fatal|exception' | tail -n 5 || true)
           if [ -z "$picked" ]; then
-            picked=$(tail -n 200 "$log" 2>/dev/null | tr -d '\r' | grep -v '^[[:space:]]*$' | tail -n 6 || true)
+            picked=$(clean_log "$log" | tail -n 5 || true)
           fi
           if [ -n "$picked" ]; then
-            printf '%s\n' "$picked" | cut -c1-380 | while IFS= read -r line; do printf '::error::%s\n' "$line"; done
+            printf '%s\n' "$picked" | while IFS= read -r line; do printf '::error::%s\n' "${line:0:900}"; done
           fi
+          if [ -f "$log" ]; then dbg="exists lines=$(grep -c '' "$log" 2>/dev/null || echo 0)"; else dbg="MISSING"; fi
+          printf '::error::[dbg linux] log=%s picked_len=%s\n' "$dbg" "${#picked}"
+      - name: Upload failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-linux
+          path: package-linux.log
+          if-no-files-found: ignore
       - name: Verify Linux artifact
         run: |
           set -euo pipefail
@@ -183,21 +217,38 @@ jobs:
         if: failure()
         run: |
           log="package-macos.log"
+          clean_log() {
+            tr '\r' '\n' < "$1" 2>/dev/null \
+              | LC_ALL=C tr -d '\000-\010\013\014\016-\037' \
+              | grep -v '^[[:space:]]*$' \
+              | tail -n 500 || true
+          }
           {
             echo "## macOS 打包失败详情"
             echo ""
             echo "```"
-            tail -n 80 "$log" 2>/dev/null || true
+            clean_log "$log" | tail -n 80
             echo "```"
-          } >> "$GITHUB_STEP_SUMMARY"
-          picked=$(tail -n 200 "$log" 2>/dev/null | tr -d '\r' | grep -iE 'error|failed' | tail -n 6 || true)
+          } >> "$GITHUB_STEP_SUMMARY" || true
+          picked=$(clean_log "$log" | grep -iE 'error|failed|fatal|exception' | tail -n 5 || true)
           if [ -z "$picked" ]; then
-            picked=$(tail -n 200 "$log" 2>/dev/null | tr -d '\r' | grep -v '^[[:space:]]*$' | tail -n 6 || true)
+            picked=$(clean_log "$log" | tail -n 5 || true)
           fi
           if [ -n "$picked" ]; then
-            printf '%s\n' "$picked" | cut -c1-380 | while IFS= read -r line; do printf '::error::%s\n' "$line"; done
+            printf '%s\n' "$picked" | while IFS= read -r line; do printf '::error::%s\n' "${line:0:900}"; done
           fi
-          printf '::error::ctx rustc=%s | nsh=%s | targets=%s\n' "$(rustc --version 2>&1)" "$(nsh --version 2>&1)" "$(rustup target list --installed 2>&1 | tr '\n' ';')"
+          if [ -f "$log" ]; then dbg="exists lines=$(grep -c '' "$log" 2>/dev/null || echo 0)"; else dbg="MISSING"; fi
+          printf '::error::[dbg macos] log=%s picked_len=%s\n' "$dbg" "${#picked}"
+          rv=$(rustc --version 2>&1 | tr '\r\n' '  ')
+          nv=$(nsh --version 2>&1 | tr '\r\n' '  ')
+          printf '::error::ctx rustc=%s | nsh=%s\n' "$rv" "$nv"
+      - name: Upload failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-macos
+          path: package-macos.log
+          if-no-files-found: ignore
       - name: Verify macOS artifact
         run: |
           set -euo pipefail
@@ -242,21 +293,39 @@ jobs:
         shell: bash
         run: |
           log="package-windows.log"
+          clean_log() {
+            tr '\r' '\n' < "$1" 2>/dev/null \
+              | LC_ALL=C tr -d '\000-\010\013\014\016-\037' \
+              | grep -v '^[[:space:]]*$' \
+              | tail -n 500 || true
+          }
           {
             echo "## Windows 打包失败详情"
             echo ""
             echo "```"
-            tail -n 80 "$log" 2>/dev/null || true
+            clean_log "$log" | tail -n 80
             echo "```"
-          } >> "$GITHUB_STEP_SUMMARY"
-          picked=$(tail -n 200 "$log" 2>/dev/null | tr -d '\r' | grep -iE 'error|failed' | tail -n 6 || true)
+          } >> "$GITHUB_STEP_SUMMARY" || true
+          picked=$(clean_log "$log" | grep -iE 'error|failed|fatal|exception' | tail -n 5 || true)
           if [ -z "$picked" ]; then
-            picked=$(tail -n 200 "$log" 2>/dev/null | tr -d '\r' | grep -v '^[[:space:]]*$' | tail -n 6 || true)
+            picked=$(clean_log "$log" | tail -n 5 || true)
           fi
           if [ -n "$picked" ]; then
-            printf '%s\n' "$picked" | cut -c1-380 | while IFS= read -r line; do printf '::error::%s\n' "$line"; done
+            printf '%s\n' "$picked" | while IFS= read -r line; do printf '::error::%s\n' "${line:0:900}"; done
           fi
-          printf '::error::ctx rustc=%s | nsh=%s | targets=%s\n' "$(rustc --version 2>&1)" "$(nsh --version 2>&1)" "$(rustup target list --installed 2>&1 | tr '\n' ';')"
+          if [ -f "$log" ]; then dbg="exists lines=$(grep -c '' "$log" 2>/dev/null || echo 0)"; else dbg="MISSING"; fi
+          printf '::error::[dbg windows] log=%s picked_len=%s\n' "$dbg" "${#picked}"
+          rv=$(rustc --version 2>&1 | tr '\r\n' '  ')
+          nv=$(nsh --version 2>&1 | tr '\r\n' '  ')
+          tv=$(rustup target list --installed 2>&1 | tr '\r\n' '  ')
+          printf '::error::ctx rustc=%s | nsh=%s | targets=%s\n' "$rv" "$nv" "$tv"
+      - name: Upload failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-windows
+          path: package-windows.log
+          if-no-files-found: ignore
       - name: Verify Windows artifact
         shell: bash
         run: |
@@ -300,6 +369,8 @@ jobs:
           rustup toolchain install 1.101.0 --profile minimal
           rustup default 1.101.0
           rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+      - name: Install describe-phase dependencies
+        run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev clang llvm
       - name: Ensure Android SDK command line tools
         run: |
           set -euo pipefail
@@ -331,32 +402,49 @@ jobs:
       - name: Publish failure details
         if: failure()
         run: |
+          clean_log() {
+            tr '\r' '\n' < "$1" 2>/dev/null \
+              | LC_ALL=C tr -d '\000-\010\013\014\016-\037' \
+              | grep -v '^[[:space:]]*$' \
+              | tail -n 500 || true
+          }
           {
             echo "## Android 失败详情"
             echo ""
             echo "```"
-            tail -n 60 sdk.log 2>/dev/null || true
+            clean_log sdk.log | tail -n 60
             echo "```"
             echo ""
             echo "```"
-            tail -n 60 package-android.log 2>/dev/null || true
+            clean_log package-android.log | tail -n 60
             echo "```"
             echo ""
             echo "```"
             echo "ANDROID_HOME=$ANDROID_HOME"
             ls -la "$ANDROID_HOME/cmdline-tools" 2>/dev/null || true
             echo "```"
-          } >> "$GITHUB_STEP_SUMMARY"
+          } >> "$GITHUB_STEP_SUMMARY" || true
           for log in sdk.log package-android.log; do
-            picked=$(tail -n 200 "$log" 2>/dev/null | tr -d '\r' | grep -iE 'error|failed' | tail -n 3 || true)
+            picked=$(clean_log "$log" | grep -iE 'error|failed|fatal|exception' | tail -n 4 || true)
             if [ -z "$picked" ]; then
-              picked=$(tail -n 200 "$log" 2>/dev/null | tr -d '\r' | grep -v '^[[:space:]]*$' | tail -n 3 || true)
+              picked=$(clean_log "$log" | tail -n 4 || true)
             fi
             if [ -n "$picked" ]; then
-              printf '%s\n' "$picked" | cut -c1-380 | while IFS= read -r line; do printf '::error::[%s] %s\n' "$log" "$line"; done
+              printf '%s\n' "$picked" | while IFS= read -r line; do printf '::error::[%s] %s\n' "$log" "${line:0:850}"; done
             fi
+            if [ -f "$log" ]; then dbg="exists lines=$(grep -c '' "$log" 2>/dev/null || echo 0)"; else dbg="MISSING"; fi
+            printf '::error::[dbg android] log=%s %s picked_len=%s\n' "$log" "$dbg" "${#picked}"
           done
-          printf '::error::ctx ANDROID_HOME=%s | sdkmanager=%s\n' "$ANDROID_HOME" "$(command -v sdkmanager || echo missing)"
+          printf '::error::ctx ANDROID_HOME=%s | sdkmanager=%s\n' "$ANDROID_HOME" "$(command -v sdkmanager 2>&1 | tr '\r\n' '  ')"
+      - name: Upload failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-android
+          path: |
+            sdk.log
+            package-android.log
+          if-no-files-found: ignore
       - name: Verify Android artifact
         run: |
           set -euo pipefail
@@ -403,21 +491,38 @@ jobs:
         if: failure()
         run: |
           log="package-ios.log"
+          clean_log() {
+            tr '\r' '\n' < "$1" 2>/dev/null \
+              | LC_ALL=C tr -d '\000-\010\013\014\016-\037' \
+              | grep -v '^[[:space:]]*$' \
+              | tail -n 500 || true
+          }
           {
             echo "## iOS 打包失败详情"
             echo ""
             echo "```"
-            tail -n 80 "$log" 2>/dev/null || true
+            clean_log "$log" | tail -n 80
             echo "```"
-          } >> "$GITHUB_STEP_SUMMARY"
-          picked=$(tail -n 200 "$log" 2>/dev/null | tr -d '\r' | grep -iE 'error|failed' | tail -n 6 || true)
+          } >> "$GITHUB_STEP_SUMMARY" || true
+          picked=$(clean_log "$log" | grep -iE 'error|failed|fatal|exception' | tail -n 5 || true)
           if [ -z "$picked" ]; then
-            picked=$(tail -n 200 "$log" 2>/dev/null | tr -d '\r' | grep -v '^[[:space:]]*$' | tail -n 6 || true)
+            picked=$(clean_log "$log" | tail -n 5 || true)
           fi
           if [ -n "$picked" ]; then
-            printf '%s\n' "$picked" | cut -c1-380 | while IFS= read -r line; do printf '::error::%s\n' "$line"; done
+            printf '%s\n' "$picked" | while IFS= read -r line; do printf '::error::%s\n' "${line:0:900}"; done
           fi
-          printf '::error::ctx rustc=%s | nsh=%s | targets=%s\n' "$(rustc --version 2>&1)" "$(nsh --version 2>&1)" "$(rustup target list --installed 2>&1 | tr '\n' ';')"
+          if [ -f "$log" ]; then dbg="exists lines=$(grep -c '' "$log" 2>/dev/null || echo 0)"; else dbg="MISSING"; fi
+          printf '::error::[dbg ios] log=%s picked_len=%s\n' "$dbg" "${#picked}"
+          rv=$(rustc --version 2>&1 | tr '\r\n' '  ')
+          nv=$(nsh --version 2>&1 | tr '\r\n' '  ')
+          printf '::error::ctx rustc=%s | nsh=%s\n' "$rv" "$nv"
+      - name: Upload failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-ios
+          path: package-ios.log
+          if-no-files-found: ignore
       - name: Verify iOS artifact
         run: |
           set -euo pipefail
