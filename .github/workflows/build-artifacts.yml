@@ -285,6 +285,7 @@ jobs:
       - name: Install Rust 1.101.0
         run: rustup toolchain install 1.101.0 --profile minimal && rustup default 1.101.0
       - name: Package Windows (build check)
+        shell: bash
         run: |
           set -o pipefail
           nsh package -v --target windows 2>&1 | tee package-windows.log
@@ -392,9 +393,16 @@ jobs:
         run: |
           set -o pipefail
           export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
+          avail_mb=$(df -Pm / | awk 'NR==2{print $4}')
+          echo "disk available MB: $avail_mb"
+          if [ "$avail_mb" -lt 9000 ] && [ -d "$ANDROID_HOME/ndk" ]; then
+            echo "freeing preinstalled NDKs"
+            du -sh "$ANDROID_HOME/ndk"/* 2>/dev/null | head -n 5 || true
+            rm -rf "$ANDROID_HOME/ndk"/*
+          fi
+          sdkmanager --list_installed 2>/dev/null | head -n 40 || true
           yes | sdkmanager --licenses || echo "licenses exit=$?"
           yes | sdkmanager "platforms;android-36" "build-tools;35.0.1" "platform-tools" "ndk;27.2.12479018" 2>&1 | tee sdk.log
-          sdkmanager --list_installed 2>/dev/null | head -n 20 || true
       - name: Package Android (build check)
         run: |
           set -o pipefail
@@ -435,7 +443,7 @@ jobs:
             if [ -f "$log" ]; then dbg="exists lines=$(grep -c '' "$log" 2>/dev/null || echo 0)"; else dbg="MISSING"; fi
             printf '::error::[dbg android] log=%s %s picked_len=%s\n' "$log" "$dbg" "${#picked}"
           done
-          printf '::error::ctx ANDROID_HOME=%s | sdkmanager=%s\n' "$ANDROID_HOME" "$(command -v sdkmanager 2>&1 | tr '\r\n' '  ')"
+          printf '::error::ctx ANDROID_HOME=%s | sdkmanager=%s | disk_avail=%s\n' "$ANDROID_HOME" "$(command -v sdkmanager 2>&1 | tr '\r\n' '  ')" "$(df -Ph / 2>/dev/null | awk 'NR==2{print $4}')"
       - name: Upload failure logs
         if: failure()
         uses: actions/upload-artifact@v4
