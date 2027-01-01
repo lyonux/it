@@ -395,14 +395,22 @@ jobs:
           export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
           avail_mb=$(df -Pm / | awk 'NR==2{print $4}')
           echo "disk available MB: $avail_mb"
-          if [ "$avail_mb" -lt 9000 ] && [ -d "$ANDROID_HOME/ndk" ]; then
-            echo "freeing preinstalled NDKs"
-            du -sh "$ANDROID_HOME/ndk"/* 2>/dev/null | head -n 5 || true
-            rm -rf "$ANDROID_HOME/ndk"/*
-          fi
+          mkdir -p "$ANDROID_HOME/licenses"
+          printf '8933bad161af4178b1185d1a37fbf41ea5269c55\n' > "$ANDROID_HOME/licenses/android-sdk-license"
+          printf 'd56f5187479451eabf01fb78af6dfcb131a6481e\n' >> "$ANDROID_HOME/licenses/android-sdk-license"
+          printf '24333f8a63b6825ea9c5514f83c2829b004d1fee\n' >> "$ANDROID_HOME/licenses/android-sdk-license"
+          printf '84831b9409646a918e30573bab4c9c9136d6d5ae\n' > "$ANDROID_HOME/licenses/android-sdk-preview-license"
           sdkmanager --list_installed 2>/dev/null | head -n 40 || true
-          yes | sdkmanager --licenses || echo "licenses exit=$?"
-          yes | sdkmanager "platforms;android-36" "build-tools;35.0.1" "platform-tools" "ndk;27.2.12479018" 2>&1 | tee sdk.log
+          sdkmanager --install "platforms;android-36" "build-tools;35.0.1" "platform-tools" < /dev/null 2>&1 | tee sdk.log
+          if [ ! -d "$ANDROID_HOME/ndk/27.2.12479018" ]; then
+            echo "installing NDK r27c via direct download"
+            curl -fsSL -o /tmp/ndk.zip https://dl.google.com/android/repository/android-ndk-r27c-linux.zip
+            unzip -q /tmp/ndk.zip -d /tmp/ndk-extract
+            mkdir -p "$ANDROID_HOME/ndk"
+            mv /tmp/ndk-extract/android-ndk-r27c "$ANDROID_HOME/ndk/27.2.12479018"
+          fi
+          ls "$ANDROID_HOME/ndk"
+          ls "$ANDROID_HOME/ndk/27.2.12479018" | head -n 10
       - name: Package Android (build check)
         run: |
           set -o pipefail
