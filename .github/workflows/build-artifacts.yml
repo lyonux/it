@@ -25,25 +25,34 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: native-shell/setup-nsh@v1
-        with:
-          version: v0.12.0
-      - name: Install WebAssembly tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y clang llvm
-          rustup toolchain install 1.101.0 --profile minimal --target wasm32-unknown-unknown
-          rustup default 1.101.0
-      - name: Print toolchain diagnostics
-        run: |
-          echo "nsh: $(nsh --version 2>&1)"
-          echo "cargo: $(cargo --version 2>&1)"
-          echo "rustc: $(rustc --version 2>&1)"
-          echo "RUSTUP_HOME=$RUSTUP_HOME CARGO_HOME=$CARGO_HOME"
-          echo "installed targets: $(rustup target list --installed 2>&1 | tr '\n' ' ')"
-          echo "clang: $(command -v clang || echo missing)"
+      - name: Install Rust 1.101.0 with wasm32 target
+        run: rustup toolchain install 1.101.0 --profile minimal --target wasm32-unknown-unknown && rustup default 1.101.0
+      - name: Install NSH CLI 0.12.0
+        run: cargo install nsh-cli --version =0.12.0 --locked
+      - name: Install WebAssembly system tools
+        run: sudo apt-get update && sudo apt-get install -y clang llvm
       - name: Package Web (build check)
-        run: CC=clang CXX=clang++ nsh package -v --target web
+        run: |
+          set -o pipefail
+          CC=clang CXX=clang++ RUSTUP_TOOLCHAIN=1.101.0 nsh package -v --target web 2>&1 | tee package-web.log
+      - name: Publish failure details
+        if: failure()
+        run: |
+          {
+            echo "## Web 打包失败详情"
+            echo ""
+            echo "```"
+            tail -n 80 package-web.log 2>/dev/null || true
+            echo "```"
+            echo ""
+            echo "```"
+            echo "nsh: $(nsh --version 2>&1)"
+            echo "rustc: $(rustc --version 2>&1)"
+            echo "cargo: $(cargo --version 2>&1)"
+            echo "RUSTUP_HOME=$RUSTUP_HOME CARGO_HOME=$CARGO_HOME"
+            echo "targets: $(rustup target list --installed 2>&1 | tr '\n' ' ')"
+            echo "```"
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Verify Web artifact
         run: |
           set -euo pipefail
@@ -93,7 +102,19 @@ jobs:
       - name: Install Rust 1.101.0
         run: rustup toolchain install 1.101.0 --profile minimal && rustup default 1.101.0
       - name: Package Linux desktop (build check)
-        run: CC=clang CXX=clang++ nsh package -v --target linux
+        run: |
+          set -o pipefail
+          CC=clang CXX=clang++ nsh package -v --target linux 2>&1 | tee package-linux.log
+      - name: Publish failure details
+        if: failure()
+        run: |
+          {
+            echo "## Linux 打包失败详情"
+            echo ""
+            echo "```"
+            tail -n 80 package-linux.log 2>/dev/null || true
+            echo "```"
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Verify Linux artifact
         run: |
           set -euo pipefail
@@ -146,7 +167,24 @@ jobs:
       - name: Install Rust 1.101.0
         run: rustup toolchain install 1.101.0 --profile minimal && rustup default 1.101.0
       - name: Package macOS (build check)
-        run: nsh package -v --target macos
+        run: |
+          set -o pipefail
+          nsh package -v --target macos 2>&1 | tee package-macos.log
+      - name: Publish failure details
+        if: failure()
+        run: |
+          {
+            echo "## macOS 打包失败详情"
+            echo ""
+            echo "```"
+            tail -n 80 package-macos.log 2>/dev/null || true
+            echo "```"
+            echo ""
+            echo "```"
+            echo "nsh: $(nsh --version 2>&1)"
+            echo "rustc: $(rustc --version 2>&1)"
+            echo "```"
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Verify macOS artifact
         run: |
           set -euo pipefail
@@ -183,7 +221,20 @@ jobs:
       - name: Install Rust 1.101.0
         run: rustup toolchain install 1.101.0 --profile minimal && rustup default 1.101.0
       - name: Package Windows (build check)
-        run: nsh package -v --target windows
+        run: |
+          set -o pipefail
+          nsh package -v --target windows 2>&1 | tee package-windows.log
+      - name: Publish failure details
+        if: failure()
+        shell: bash
+        run: |
+          {
+            echo "## Windows 打包失败详情"
+            echo ""
+            echo "```"
+            tail -n 80 package-windows.log 2>/dev/null || true
+            echo "```"
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Verify Windows artifact
         shell: bash
         run: |
@@ -246,13 +297,34 @@ jobs:
           sdkmanager --version
       - name: Install Android SDK packages
         run: |
-          set -euo pipefail
+          set -o pipefail
           export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
-          yes | sdkmanager --licenses > /dev/null || true
-          yes | sdkmanager "platforms;android-36" "build-tools;35.0.1" "platform-tools" "ndk;27.2.12479018"
-          sdkmanager --list_installed 2>/dev/null || sdkmanager --list 2>/dev/null | head -n 5 || true
+          yes | sdkmanager --licenses || echo "licenses exit=$?"
+          yes | sdkmanager "platforms;android-36" "build-tools;35.0.1" "platform-tools" "ndk;27.2.12479018" 2>&1 | tee sdk.log
+          sdkmanager --list_installed 2>/dev/null | head -n 20 || true
       - name: Package Android (build check)
-        run: CC=clang CXX=clang++ nsh package -v --target android
+        run: |
+          set -o pipefail
+          CC=clang CXX=clang++ nsh package -v --target android 2>&1 | tee package-android.log
+      - name: Publish failure details
+        if: failure()
+        run: |
+          {
+            echo "## Android 失败详情"
+            echo ""
+            echo "```"
+            tail -n 60 sdk.log 2>/dev/null || true
+            echo "```"
+            echo ""
+            echo "```"
+            tail -n 60 package-android.log 2>/dev/null || true
+            echo "```"
+            echo ""
+            echo "```"
+            echo "ANDROID_HOME=$ANDROID_HOME"
+            ls -la "$ANDROID_HOME/cmdline-tools" 2>/dev/null || true
+            echo "```"
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Verify Android artifact
         run: |
           set -euo pipefail
@@ -292,7 +364,24 @@ jobs:
           rustup default 1.101.0
           rustup target add aarch64-apple-ios-sim aarch64-apple-ios
       - name: Package iOS simulator (build check)
-        run: nsh package -v --target ios-simulator
+        run: |
+          set -o pipefail
+          nsh package -v --target ios-simulator 2>&1 | tee package-ios.log
+      - name: Publish failure details
+        if: failure()
+        run: |
+          {
+            echo "## iOS 打包失败详情"
+            echo ""
+            echo "```"
+            tail -n 80 package-ios.log 2>/dev/null || true
+            echo "```"
+            echo ""
+            echo "```"
+            echo "nsh: $(nsh --version 2>&1)"
+            echo "rustc: $(rustc --version 2>&1)"
+            echo "```"
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Verify iOS artifact
         run: |
           set -euo pipefail
