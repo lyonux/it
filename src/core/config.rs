@@ -80,6 +80,10 @@ impl DataUnit {
         }
     }
 
+    pub fn from_label(label: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|unit| unit.label() == label)
+    }
+
     fn multiplier(self) -> u128 {
         match self {
             Self::KB => 1024,
@@ -108,6 +112,10 @@ impl RateUnit {
             Self::Mbit => "Mbit/s",
             Self::Gbit => "Gbit/s",
         }
+    }
+
+    pub fn from_label(label: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|unit| unit.label() == label)
     }
 
     fn multiplier(self) -> u128 {

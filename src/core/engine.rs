@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
@@ -11,6 +12,7 @@ use crate::{
     core::{
         config::{AppConfig, MAX_THREADS},
         limiter::{READ_CHUNK_BYTES, RateLimiter, Reserve},
+        speed::SpeedSnapshot,
         state::{RunStatus, SpeedSession},
         stats::StatsSnapshot,
     },
@@ -26,6 +28,7 @@ pub struct EngineSnapshot {
     pub config: AppConfig,
     pub status: RunStatus,
     pub stats: StatsSnapshot,
+    pub speed: SpeedSnapshot,
     pub error: Option<String>,
     pub running_workers: usize,
 }
@@ -36,9 +39,11 @@ struct Shared {
     config: AppConfig,
     generation: u64,
     limiter: RateLimiter,
+    limiter_revision: u64,
     reserved_bytes: u64,
     consecutive_failures: u32,
-    running_workers: usize,
+    workers: BTreeMap<u32, u64>,
+    next_worker_instance: u64,
 }
 
 impl Shared {
@@ -49,17 +54,24 @@ impl Shared {
             config,
             generation: 0,
             limiter: RateLimiter::new(limit, Instant::now()),
+            limiter_revision: 0,
             reserved_bytes: 0,
             consecutive_failures: 0,
-            running_workers: 0,
+            workers: BTreeMap::new(),
+            next_worker_instance: 0,
         }
     }
+}
+
+struct WorkerTask {
+    instance: u64,
+    spawned: Spawned<()>,
 }
 
 #[derive(Clone)]
 pub struct Engine {
     shared: Arc<Mutex<Shared>>,
-    tasks: std::rc::Rc<std::cell::RefCell<Vec<Spawned<()>>>>,
+    tasks: std::rc::Rc<std::cell::RefCell<BTreeMap<u32, WorkerTask>>>,
     client: HttpClient,
 }
 
@@ -67,30 +79,63 @@ impl Engine {
     pub fn new(config: AppConfig) -> Result<Self, String> {
         Ok(Self {
             shared: Arc::new(Mutex::new(Shared::new(config))),
-            tasks: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+            tasks: std::rc::Rc::new(std::cell::RefCell::new(BTreeMap::new())),
             client: HttpClient::new()?,
         })
     }
 
     pub fn snapshot(&self) -> EngineSnapshot {
-        let shared = lock(&self.shared);
-        EngineSnapshot {
-            config: shared.config.clone(),
-            status: shared.session.status,
-            stats: shared.session.snapshot(Instant::now()),
-            error: shared.session.error.clone(),
-            running_workers: shared.running_workers,
-        }
+        snapshot_at(&lock(&self.shared), Instant::now())
     }
 
-    pub fn update_config(&self, config: AppConfig) {
+    /// 保存前结算当前部分窗口（曲线为空时零头也成点），配置、统计和曲线来自
+    /// 同一个锁内切面。
+    pub fn snapshot_for_save(&self) -> EngineSnapshot {
+        let now = Instant::now();
         let mut shared = lock(&self.shared);
-        if shared.session.status == RunStatus::Running {
-            // 运行中仅后台开关可改；它不改变当前下载参数，但应进入保存时快照。
-            shared.config.keep_background = config.keep_background;
-        } else {
-            shared.config = config;
+        shared.session.sample_for_save(now);
+        snapshot_at(&shared, now)
+    }
+
+    pub fn sample(&self) {
+        lock(&self.shared).session.sample(Instant::now());
+    }
+
+    pub fn update_config(&self, config: AppConfig) -> Result<(), String> {
+        config.validate()?;
+        if config.threads == 0 || config.threads > MAX_THREADS {
+            return Err("线程数必须为 1～128 的整数".to_owned());
         }
+        let total_limit = config.total_traffic.as_bytes()?;
+        let rate_limit = config.bandwidth.as_bits_per_second()?;
+        let now = Instant::now();
+        let mut reached_limit = false;
+        let (generation, running) = {
+            let mut shared = lock(&self.shared);
+            let running = shared.session.status == RunStatus::Running;
+            if running {
+                if shared.config.bandwidth != config.bandwidth {
+                    shared.limiter.set_rate(rate_limit, now);
+                    shared.limiter_revision = shared.limiter_revision.wrapping_add(1);
+                }
+                shared.config = config;
+                if total_limit.is_some_and(|limit| shared.session.stats.bytes() >= limit) {
+                    shared.session.reach_limit(now)?;
+                    shared.generation = shared.generation.wrapping_add(1);
+                    reached_limit = true;
+                }
+            } else {
+                shared.config = config;
+            }
+            (shared.generation, running)
+        };
+        if reached_limit {
+            self.cancel_tasks();
+        } else if running {
+            self.reap_finished_tasks();
+            self.spawn_workers(generation);
+        }
+        Ok(())
     }
 
     pub fn start(&self, config: AppConfig) -> Result<(), String> {
@@ -99,7 +144,7 @@ impl Engine {
             return Err("线程数必须为 1～128 的整数".to_owned());
         }
         if lock(&self.shared).session.status == RunStatus::Running {
-            return Ok(());
+            return self.update_config(config);
         }
         // 先取消并释放旧代资源，再创建新限速桶，避免旧 Permit 污染新代额度。
         self.cancel_tasks();
@@ -108,7 +153,7 @@ impl Engine {
         let rate_limit = config.bandwidth.as_bits_per_second()?;
         let generation = {
             let mut shared = lock(&self.shared);
-            shared.config = config.clone();
+            shared.config = config;
             if total_limit.is_some_and(|limit| shared.session.stats.bytes() >= limit) {
                 shared.session.reach_limit(now)?;
                 return Err(
@@ -118,25 +163,12 @@ impl Engine {
             shared.generation = shared.generation.wrapping_add(1);
             shared.session.start(now);
             shared.limiter = RateLimiter::new(rate_limit, now);
+            shared.limiter_revision = shared.limiter_revision.wrapping_add(1);
             shared.reserved_bytes = 0;
             shared.consecutive_failures = 0;
-            shared.running_workers = 0;
             shared.generation
         };
-        let mut tasks = self.tasks.borrow_mut();
-        for worker_id in 0..config.threads {
-            let engine = self.clone();
-            let completed = self.clone();
-            tasks.push(spawn(async move {
-                engine.worker(generation, worker_id).await;
-                let mut shared = lock(&completed.shared);
-                if generation == shared.generation {
-                    shared.running_workers = shared.running_workers.saturating_sub(1);
-                }
-            }));
-        }
-        drop(tasks);
-        lock(&self.shared).running_workers = config.threads as usize;
+        self.spawn_workers(generation);
         Ok(())
     }
 
@@ -147,7 +179,6 @@ impl Engine {
     pub fn pause_at(&self, stopped_at: Instant) {
         let mut shared = lock(&self.shared);
         shared.generation = shared.generation.wrapping_add(1);
-        shared.running_workers = 0;
         if let Err(error) = shared.session.pause(stopped_at) {
             shared.session.status = RunStatus::Failed;
             shared.session.error = Some(error);
@@ -158,13 +189,16 @@ impl Engine {
 
     pub fn reset(&self, config: AppConfig) {
         self.cancel_tasks();
+        let now = Instant::now();
+        let limit = config.bandwidth.as_bits_per_second().ok().flatten();
         let mut shared = lock(&self.shared);
         shared.generation = shared.generation.wrapping_add(1);
         shared.session.reset();
         shared.config = config;
+        shared.limiter = RateLimiter::new(limit, now);
+        shared.limiter_revision = shared.limiter_revision.wrapping_add(1);
         shared.reserved_bytes = 0;
         shared.consecutive_failures = 0;
-        shared.running_workers = 0;
     }
 
     /// 页面退出时幂等停止任务，保留内存中的统计供当前生命周期检查。
@@ -178,33 +212,102 @@ impl Engine {
         self.cancel_tasks();
     }
 
-    /// 终止达到上限或失败后的其余请求，通常在 UI 的 500ms 刷新点调用。
+    /// 终止达到上限或失败后的其余请求，并回收已结束 worker 的句柄。
     pub fn reap_terminal(&self) {
         let terminal = lock(&self.shared).session.status != RunStatus::Running;
         if terminal {
             self.cancel_tasks();
+        } else {
+            self.reap_finished_tasks();
         }
+    }
+
+    fn spawn_workers(&self, generation: u64) {
+        loop {
+            let next = {
+                let mut shared = lock(&self.shared);
+                if generation != shared.generation || shared.session.status != RunStatus::Running {
+                    None
+                } else {
+                    (0..shared.config.threads)
+                        .find(|worker_id| !shared.workers.contains_key(worker_id))
+                        .map(|worker_id| {
+                            let instance = shared.next_worker_instance;
+                            shared.next_worker_instance =
+                                shared.next_worker_instance.wrapping_add(1);
+                            shared.workers.insert(worker_id, instance);
+                            (worker_id, instance)
+                        })
+                }
+            };
+            let Some((worker_id, instance)) = next else {
+                break;
+            };
+            let engine = self.clone();
+            let completed = self.clone();
+            let spawned = spawn(async move {
+                engine.worker(generation, worker_id).await;
+                // The worker left on its own (a lower thread count, or the
+                // config rose again while it was finishing): release its
+                // slot, then fill whatever the current thread count lacks.
+                let respawn = {
+                    let mut shared = lock(&completed.shared);
+                    if generation == shared.generation
+                        && shared.workers.get(&worker_id) == Some(&instance)
+                    {
+                        shared.workers.remove(&worker_id);
+                        shared.session.status == RunStatus::Running
+                    } else {
+                        false
+                    }
+                };
+                if respawn {
+                    completed.reap_finished_tasks();
+                    completed.spawn_workers(generation);
+                }
+            });
+            self.tasks
+                .borrow_mut()
+                .insert(worker_id, WorkerTask { instance, spawned });
+        }
+    }
+
+    fn reap_finished_tasks(&self) {
+        let active = lock(&self.shared).workers.clone();
+        self.tasks
+            .borrow_mut()
+            .retain(|worker_id, task| active.get(worker_id) == Some(&task.instance));
     }
 
     fn cancel_tasks(&self) {
-        for task in self.tasks.borrow_mut().drain(..) {
-            task.cancel();
+        lock(&self.shared).workers.clear();
+        let tasks = {
+            let mut tasks = self.tasks.borrow_mut();
+            std::mem::take(&mut *tasks)
+        };
+        for (_, task) in tasks {
+            task.spawned.cancel();
         }
-        lock(&self.shared).running_workers = 0;
     }
 
-    async fn worker(self, generation: u64, _worker_id: u32) {
+    async fn worker(self, generation: u64, worker_id: u32) {
         loop {
             let url = {
                 let shared = lock(&self.shared);
-                if generation != shared.generation || shared.session.status != RunStatus::Running {
+                if generation != shared.generation
+                    || shared.session.status != RunStatus::Running
+                    || worker_id >= shared.config.threads
+                {
                     return;
                 }
                 shared.config.selected_address().url
             };
             match with_timeout(self.client.get(&url), CONNECT_TIMEOUT).await {
                 Ok(Ok(response)) if (200..300).contains(&response.status) => {
-                    match self.consume_response(generation, response.body).await {
+                    match self
+                        .consume_response(generation, worker_id, response.body)
+                        .await
+                    {
                         Ok(()) => {
                             let mut shared = lock(&self.shared);
                             if generation == shared.generation
@@ -237,10 +340,15 @@ impl Engine {
         }
     }
 
-    async fn consume_response(&self, generation: u64, mut body: HttpBody) -> Result<(), String> {
+    async fn consume_response(
+        &self,
+        generation: u64,
+        worker_id: u32,
+        mut body: HttpBody,
+    ) -> Result<(), String> {
         let mut received_any = false;
         loop {
-            let permit = match self.reserve(generation) {
+            let permit = match self.reserve(generation, worker_id) {
                 ReserveDecision::Granted(permit) => permit,
                 ReserveDecision::Wait(duration) => {
                     timer(duration).await;
@@ -265,10 +373,13 @@ impl Engine {
         }
     }
 
-    fn reserve(&self, generation: u64) -> ReserveDecision {
+    fn reserve(&self, generation: u64, worker_id: u32) -> ReserveDecision {
         let mut shared = lock(&self.shared);
         let now = Instant::now();
-        if generation != shared.generation || shared.session.status != RunStatus::Running {
+        if generation != shared.generation
+            || shared.session.status != RunStatus::Running
+            || worker_id >= shared.config.threads
+        {
             return ReserveDecision::Stopped;
         }
         let total_limit = match shared.config.total_traffic.as_bytes() {
@@ -295,6 +406,7 @@ impl Engine {
                     ReserveDecision::Granted(Permit {
                         shared: Arc::clone(&self.shared),
                         generation,
+                        rate_revision: shared.limiter_revision,
                         granted,
                         active: true,
                     })
@@ -308,6 +420,7 @@ impl Engine {
                     ReserveDecision::Granted(Permit {
                         shared: Arc::clone(&self.shared),
                         generation,
+                        rate_revision: shared.limiter_revision,
                         granted,
                         active: true,
                     })
@@ -334,6 +447,17 @@ impl Engine {
         timer(delay).await;
         lock(&self.shared).generation == generation
             && lock(&self.shared).session.status == RunStatus::Running
+    }
+}
+
+fn snapshot_at(shared: &Shared, now: Instant) -> EngineSnapshot {
+    EngineSnapshot {
+        config: shared.config.clone(),
+        status: shared.session.status,
+        stats: shared.session.snapshot(now),
+        speed: shared.session.speed_snapshot(),
+        error: shared.session.error.clone(),
+        running_workers: shared.workers.len(),
     }
 }
 
@@ -364,6 +488,7 @@ enum ReserveDecision {
 struct Permit {
     shared: Arc<Mutex<Shared>>,
     generation: u64,
+    rate_revision: u64,
     granted: u64,
     active: bool,
 }
@@ -373,9 +498,11 @@ impl Permit {
         let now = Instant::now();
         let mut shared = lock(&self.shared);
         shared.reserved_bytes = shared.reserved_bytes.saturating_sub(self.granted);
-        shared
-            .limiter
-            .release(self.granted.saturating_sub(count), now);
+        if self.rate_revision == shared.limiter_revision {
+            shared
+                .limiter
+                .release(self.granted.saturating_sub(count), now);
+        }
         self.active = false;
         if self.generation != shared.generation {
             return Commit::Stopped;
@@ -396,6 +523,10 @@ impl Permit {
             let _ = shared.session.stats.stop(now);
             return Commit::Stopped;
         }
+        // Any bytes arriving prove the node serves the round: a worker that
+        // is still waiting for its turn (a browser hands out six connections
+        // per host) must not run the failure count up to ending the round.
+        shared.consecutive_failures = 0;
         if let Ok(Some(limit)) = shared.config.total_traffic.as_bytes()
             && shared.session.stats.bytes() >= limit
         {
@@ -413,7 +544,9 @@ impl Drop for Permit {
         }
         let mut shared = lock(&self.shared);
         shared.reserved_bytes = shared.reserved_bytes.saturating_sub(self.granted);
-        shared.limiter.release(self.granted, Instant::now());
+        if self.rate_revision == shared.limiter_revision {
+            shared.limiter.release(self.granted, Instant::now());
+        }
     }
 }
 
@@ -467,6 +600,7 @@ mod tests {
         let permit = Permit {
             shared: Arc::clone(&shared),
             generation: 7,
+            rate_revision: lock(&shared).limiter_revision,
             granted: 50,
             active: true,
         };
@@ -476,6 +610,25 @@ mod tests {
             .snapshot(now + Duration::from_secs(20));
         assert_eq!(snapshot.bytes, 150);
         assert_eq!(snapshot.active_ms, 1_000);
+    }
+
+    #[test]
+    fn received_bytes_clear_the_failure_count_of_waiting_workers() {
+        let now = Instant::now();
+        let mut shared = Shared::new(AppConfig::default());
+        shared.generation = 7;
+        shared.session.start(now);
+        shared.consecutive_failures = 2;
+        let shared = Arc::new(Mutex::new(shared));
+        let permit = Permit {
+            shared: Arc::clone(&shared),
+            generation: 7,
+            rate_revision: lock(&shared).limiter_revision,
+            granted: 50,
+            active: true,
+        };
+        assert_eq!(permit.commit(50), Commit::Continue);
+        assert_eq!(lock(&shared).consecutive_failures, 0);
     }
 
     #[test]
@@ -490,6 +643,7 @@ mod tests {
         let permit = Permit {
             shared: Arc::clone(&shared),
             generation: 7,
+            rate_revision: lock(&shared).limiter_revision,
             granted: 50,
             active: true,
         };

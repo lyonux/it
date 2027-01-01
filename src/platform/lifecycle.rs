@@ -9,14 +9,16 @@ pub enum LifecycleEvent {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub fn install_web_lifecycle<F>(callback: F) -> Option<Box<dyn FnOnce()>>
+pub fn install_web_lifecycle<F>(callback: F) -> Result<Option<Box<dyn FnOnce()>>, String>
 where
     F: Fn(LifecycleEvent) + 'static,
 {
     use wasm_bindgen::{JsCast, closure::Closure};
 
-    let window = web_sys::window()?;
-    let document = window.document()?;
+    let window = web_sys::window().ok_or_else(|| "当前页面没有 Window 对象".to_owned())?;
+    let document = window
+        .document()
+        .ok_or_else(|| "当前页面没有 Document 对象".to_owned())?;
     let callback = std::rc::Rc::new(callback);
 
     let visibility_callback = {
@@ -35,25 +37,31 @@ where
             "visibilitychange",
             visibility_callback.as_ref().unchecked_ref(),
         )
-        .ok()?;
+        .map_err(|_| "无法注册页面可见性监听".to_owned())?;
 
     let pagehide_callback = {
         let callback = std::rc::Rc::clone(&callback);
         Closure::<dyn Fn()>::new(move || callback(LifecycleEvent::Frozen))
     };
-    window
+    if window
         .add_event_listener_with_callback("pagehide", pagehide_callback.as_ref().unchecked_ref())
-        .ok()?;
+        .is_err()
+    {
+        let _ = document.remove_event_listener_with_callback(
+            "visibilitychange",
+            visibility_callback.as_ref().unchecked_ref(),
+        );
+        return Err("无法注册页面离开监听".to_owned());
+    }
 
     let pageshow_callback = {
         let callback = std::rc::Rc::clone(&callback);
         Closure::<dyn Fn()>::new(move || callback(LifecycleEvent::Foreground))
     };
-    window
+    if window
         .add_event_listener_with_callback("pageshow", pageshow_callback.as_ref().unchecked_ref())
-        .ok()?;
-
-    Some(Box::new(move || {
+        .is_err()
+    {
         let _ = document.remove_event_listener_with_callback(
             "visibilitychange",
             visibility_callback.as_ref().unchecked_ref(),
@@ -62,17 +70,44 @@ where
             "pagehide",
             pagehide_callback.as_ref().unchecked_ref(),
         );
-        let _ = window.remove_event_listener_with_callback(
-            "pageshow",
-            pageshow_callback.as_ref().unchecked_ref(),
-        );
-    }))
+        return Err("无法注册页面恢复监听".to_owned());
+    }
+
+    Ok(Some(Box::new(move || {
+        if document
+            .remove_event_listener_with_callback(
+                "visibilitychange",
+                visibility_callback.as_ref().unchecked_ref(),
+            )
+            .is_err()
+        {
+            log::error!("无法移除页面可见性监听");
+        }
+        if window
+            .remove_event_listener_with_callback(
+                "pagehide",
+                pagehide_callback.as_ref().unchecked_ref(),
+            )
+            .is_err()
+        {
+            log::error!("无法移除页面离开监听");
+        }
+        if window
+            .remove_event_listener_with_callback(
+                "pageshow",
+                pageshow_callback.as_ref().unchecked_ref(),
+            )
+            .is_err()
+        {
+            log::error!("无法移除页面恢复监听");
+        }
+    })))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn install_web_lifecycle<F>(_callback: F) -> Option<Box<dyn FnOnce()>>
+pub fn install_web_lifecycle<F>(_callback: F) -> Result<Option<Box<dyn FnOnce()>>, String>
 where
     F: Fn(LifecycleEvent) + 'static,
 {
-    None
+    Ok(None)
 }

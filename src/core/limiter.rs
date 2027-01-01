@@ -33,6 +33,20 @@ impl RateLimiter {
         }
     }
 
+    pub fn set_rate(&mut self, bits_per_second: Option<u64>, now: Instant) {
+        self.refill(now);
+        let previous = self.bytes_per_second;
+        self.bytes_per_second = bits_per_second.map(|value| value as f64 / 8.0);
+        self.capacity = self
+            .bytes_per_second
+            .map_or(0.0, |rate| (rate * 0.1).max(1.0));
+        self.tokens = if previous.is_some() && self.bytes_per_second.is_some() {
+            self.tokens.min(self.capacity)
+        } else {
+            0.0
+        };
+    }
+
     pub fn reserve(&mut self, maximum: u64, now: Instant) -> Reserve {
         let maximum = maximum.min(READ_CHUNK_BYTES);
         if maximum == 0 {
@@ -41,7 +55,7 @@ impl RateLimiter {
         let Some(rate) = self.bytes_per_second else {
             return Reserve::Grant(maximum);
         };
-        self.refill(now, rate);
+        self.refill(now);
         if self.tokens < 1.0 {
             let missing = 1.0 - self.tokens;
             let wait = Duration::from_secs_f64((missing / rate).clamp(0.001, 60.0));
@@ -53,19 +67,22 @@ impl RateLimiter {
     }
 
     pub fn release(&mut self, granted: u64, now: Instant) {
-        let Some(rate) = self.bytes_per_second else {
+        if self.bytes_per_second.is_none() {
+            self.last_refill = now;
             return;
-        };
-        self.refill(now, rate);
+        }
+        self.refill(now);
         self.tokens = (self.tokens + granted as f64).min(self.capacity);
     }
 
-    fn refill(&mut self, now: Instant, rate: f64) {
-        let elapsed = now
-            .checked_duration_since(self.last_refill)
-            .unwrap_or_default()
-            .as_secs_f64();
-        self.tokens = (self.tokens + elapsed * rate).min(self.capacity);
+    fn refill(&mut self, now: Instant) {
+        if let Some(rate) = self.bytes_per_second {
+            let elapsed = now
+                .checked_duration_since(self.last_refill)
+                .unwrap_or_default()
+                .as_secs_f64();
+            self.tokens = (self.tokens + elapsed * rate).min(self.capacity);
+        }
         self.last_refill = now;
     }
 }
@@ -98,5 +115,38 @@ mod tests {
         assert_eq!(limiter.reserve(16_384, later), Reserve::Grant(100));
         limiter.release(50, later);
         assert_eq!(limiter.reserve(16_384, later), Reserve::Grant(50));
+    }
+
+    #[test]
+    fn rate_changes_apply_to_the_same_bucket_without_old_burst_capacity() {
+        let now = Instant::now();
+        let mut limiter = RateLimiter::new(Some(8_000), now);
+        let later = now + Duration::from_millis(100);
+        limiter.set_rate(Some(4_000), later);
+        assert_eq!(limiter.reserve(16_384, later), Reserve::Grant(50));
+        limiter.set_rate(Some(16_000), later);
+        assert!(matches!(limiter.reserve(16_384, later), Reserve::Wait(_)));
+        assert_eq!(
+            limiter.reserve(16_384, later + Duration::from_millis(100)),
+            Reserve::Grant(200)
+        );
+    }
+
+    #[test]
+    fn disabling_and_reenabling_does_not_bank_unlimited_time() {
+        let now = Instant::now();
+        let mut limiter = RateLimiter::new(Some(8_000), now);
+        limiter.set_rate(None, now);
+        assert_eq!(limiter.reserve(16_384, now), Reserve::Grant(16_384));
+        let reenabled = now + Duration::from_secs(10);
+        limiter.set_rate(Some(8_000), reenabled);
+        assert!(matches!(
+            limiter.reserve(16_384, reenabled),
+            Reserve::Wait(_)
+        ));
+        assert_eq!(
+            limiter.reserve(16_384, reenabled + Duration::from_millis(100)),
+            Reserve::Grant(100)
+        );
     }
 }
