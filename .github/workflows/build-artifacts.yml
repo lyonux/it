@@ -38,21 +38,22 @@ jobs:
       - name: Publish failure details
         if: failure()
         run: |
+          log="package-web.log"
           {
             echo "## Web 打包失败详情"
             echo ""
             echo "```"
-            tail -n 80 package-web.log 2>/dev/null || true
-            echo "```"
-            echo ""
-            echo "```"
-            echo "nsh: $(nsh --version 2>&1)"
-            echo "rustc: $(rustc --version 2>&1)"
-            echo "cargo: $(cargo --version 2>&1)"
-            echo "RUSTUP_HOME=$RUSTUP_HOME CARGO_HOME=$CARGO_HOME"
-            echo "targets: $(rustup target list --installed 2>&1 | tr '\n' ' ')"
+            tail -n 80 "$log" 2>/dev/null || true
             echo "```"
           } >> "$GITHUB_STEP_SUMMARY"
+          picked=$(tail -n 200 "$log" 2>/dev/null | tr -d '\r' | grep -iE 'error|failed' | tail -n 6 || true)
+          if [ -z "$picked" ]; then
+            picked=$(tail -n 200 "$log" 2>/dev/null | tr -d '\r' | grep -v '^[[:space:]]*$' | tail -n 6 || true)
+          fi
+          if [ -n "$picked" ]; then
+            printf '%s\n' "$picked" | cut -c1-380 | while IFS= read -r line; do printf '::error::%s\n' "$line"; done
+          fi
+          printf '::error::ctx rustc=%s | nsh=%s | targets=%s\n' "$(rustc --version 2>&1)" "$(nsh --version 2>&1)" "$(rustup target list --installed 2>&1 | tr '\n' ';')"
       - name: Verify Web artifact
         run: |
           set -euo pipefail
@@ -108,13 +109,21 @@ jobs:
       - name: Publish failure details
         if: failure()
         run: |
+          log="package-linux.log"
           {
             echo "## Linux 打包失败详情"
             echo ""
             echo "```"
-            tail -n 80 package-linux.log 2>/dev/null || true
+            tail -n 80 "$log" 2>/dev/null || true
             echo "```"
           } >> "$GITHUB_STEP_SUMMARY"
+          picked=$(tail -n 200 "$log" 2>/dev/null | tr -d '\r' | grep -iE 'error|failed' | tail -n 6 || true)
+          if [ -z "$picked" ]; then
+            picked=$(tail -n 200 "$log" 2>/dev/null | tr -d '\r' | grep -v '^[[:space:]]*$' | tail -n 6 || true)
+          fi
+          if [ -n "$picked" ]; then
+            printf '%s\n' "$picked" | cut -c1-380 | while IFS= read -r line; do printf '::error::%s\n' "$line"; done
+          fi
       - name: Verify Linux artifact
         run: |
           set -euo pipefail
@@ -173,18 +182,22 @@ jobs:
       - name: Publish failure details
         if: failure()
         run: |
+          log="package-macos.log"
           {
             echo "## macOS 打包失败详情"
             echo ""
             echo "```"
-            tail -n 80 package-macos.log 2>/dev/null || true
-            echo "```"
-            echo ""
-            echo "```"
-            echo "nsh: $(nsh --version 2>&1)"
-            echo "rustc: $(rustc --version 2>&1)"
+            tail -n 80 "$log" 2>/dev/null || true
             echo "```"
           } >> "$GITHUB_STEP_SUMMARY"
+          picked=$(tail -n 200 "$log" 2>/dev/null | tr -d '\r' | grep -iE 'error|failed' | tail -n 6 || true)
+          if [ -z "$picked" ]; then
+            picked=$(tail -n 200 "$log" 2>/dev/null | tr -d '\r' | grep -v '^[[:space:]]*$' | tail -n 6 || true)
+          fi
+          if [ -n "$picked" ]; then
+            printf '%s\n' "$picked" | cut -c1-380 | while IFS= read -r line; do printf '::error::%s\n' "$line"; done
+          fi
+          printf '::error::ctx rustc=%s | nsh=%s | targets=%s\n' "$(rustc --version 2>&1)" "$(nsh --version 2>&1)" "$(rustup target list --installed 2>&1 | tr '\n' ';')"
       - name: Verify macOS artifact
         run: |
           set -euo pipefail
@@ -228,13 +241,22 @@ jobs:
         if: failure()
         shell: bash
         run: |
+          log="package-windows.log"
           {
             echo "## Windows 打包失败详情"
             echo ""
             echo "```"
-            tail -n 80 package-windows.log 2>/dev/null || true
+            tail -n 80 "$log" 2>/dev/null || true
             echo "```"
           } >> "$GITHUB_STEP_SUMMARY"
+          picked=$(tail -n 200 "$log" 2>/dev/null | tr -d '\r' | grep -iE 'error|failed' | tail -n 6 || true)
+          if [ -z "$picked" ]; then
+            picked=$(tail -n 200 "$log" 2>/dev/null | tr -d '\r' | grep -v '^[[:space:]]*$' | tail -n 6 || true)
+          fi
+          if [ -n "$picked" ]; then
+            printf '%s\n' "$picked" | cut -c1-380 | while IFS= read -r line; do printf '::error::%s\n' "$line"; done
+          fi
+          printf '::error::ctx rustc=%s | nsh=%s | targets=%s\n' "$(rustc --version 2>&1)" "$(nsh --version 2>&1)" "$(rustup target list --installed 2>&1 | tr '\n' ';')"
       - name: Verify Windows artifact
         shell: bash
         run: |
@@ -325,6 +347,16 @@ jobs:
             ls -la "$ANDROID_HOME/cmdline-tools" 2>/dev/null || true
             echo "```"
           } >> "$GITHUB_STEP_SUMMARY"
+          for log in sdk.log package-android.log; do
+            picked=$(tail -n 200 "$log" 2>/dev/null | tr -d '\r' | grep -iE 'error|failed' | tail -n 3 || true)
+            if [ -z "$picked" ]; then
+              picked=$(tail -n 200 "$log" 2>/dev/null | tr -d '\r' | grep -v '^[[:space:]]*$' | tail -n 3 || true)
+            fi
+            if [ -n "$picked" ]; then
+              printf '%s\n' "$picked" | cut -c1-380 | while IFS= read -r line; do printf '::error::[%s] %s\n' "$log" "$line"; done
+            fi
+          done
+          printf '::error::ctx ANDROID_HOME=%s | sdkmanager=%s\n' "$ANDROID_HOME" "$(command -v sdkmanager || echo missing)"
       - name: Verify Android artifact
         run: |
           set -euo pipefail
@@ -370,18 +402,22 @@ jobs:
       - name: Publish failure details
         if: failure()
         run: |
+          log="package-ios.log"
           {
             echo "## iOS 打包失败详情"
             echo ""
             echo "```"
-            tail -n 80 package-ios.log 2>/dev/null || true
-            echo "```"
-            echo ""
-            echo "```"
-            echo "nsh: $(nsh --version 2>&1)"
-            echo "rustc: $(rustc --version 2>&1)"
+            tail -n 80 "$log" 2>/dev/null || true
             echo "```"
           } >> "$GITHUB_STEP_SUMMARY"
+          picked=$(tail -n 200 "$log" 2>/dev/null | tr -d '\r' | grep -iE 'error|failed' | tail -n 6 || true)
+          if [ -z "$picked" ]; then
+            picked=$(tail -n 200 "$log" 2>/dev/null | tr -d '\r' | grep -v '^[[:space:]]*$' | tail -n 6 || true)
+          fi
+          if [ -n "$picked" ]; then
+            printf '%s\n' "$picked" | cut -c1-380 | while IFS= read -r line; do printf '::error::%s\n' "$line"; done
+          fi
+          printf '::error::ctx rustc=%s | nsh=%s | targets=%s\n' "$(rustc --version 2>&1)" "$(nsh --version 2>&1)" "$(rustup target list --installed 2>&1 | tr '\n' ';')"
       - name: Verify iOS artifact
         run: |
           set -euo pipefail
