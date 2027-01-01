@@ -28,7 +28,6 @@ jobs:
       - uses: native-shell/setup-nsh@v1
         with:
           version: v0.12.0
-          components: web
       - name: Install WebAssembly tools
         run: |
           sudo apt-get update
@@ -138,7 +137,7 @@ jobs:
 
   macos:
     name: macOS app
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: native-shell/setup-nsh@v1
@@ -214,6 +213,9 @@ jobs:
   android:
     name: Android APK
     runs-on: ubuntu-24.04
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
     steps:
       - uses: actions/checkout@v4
       - uses: native-shell/setup-nsh@v1
@@ -225,7 +227,30 @@ jobs:
           rustup toolchain install 1.101.0 --profile minimal
           rustup default 1.101.0
           rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+      - name: Ensure Android SDK command line tools
+        run: |
+          set -euo pipefail
+          sudo mkdir -p "$ANDROID_HOME"
+          sudo chown -R "$USER":"$USER" "$ANDROID_HOME"
+          if ! command -v sdkmanager >/dev/null 2>&1; then
+            if ! command -v java >/dev/null 2>&1; then
+              sudo apt-get update && sudo apt-get install -y openjdk-17-jdk-headless
+            fi
+            curl -fsSL -o /tmp/cmdline-tools.zip https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+            unzip -q /tmp/cmdline-tools.zip -d /tmp/clt
+            mkdir -p "$ANDROID_HOME/cmdline-tools"
+            mv /tmp/clt/cmdline-tools "$ANDROID_HOME/cmdline-tools/latest"
+            echo "$ANDROID_HOME/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+            export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
+          fi
+          sdkmanager --version
+      - name: Install Android SDK packages
+        run: |
+          set -euo pipefail
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
+          yes | sdkmanager --licenses > /dev/null || true
           yes | sdkmanager "platforms;android-36" "build-tools;35.0.1" "platform-tools" "ndk;27.2.12479018"
+          sdkmanager --list_installed 2>/dev/null || sdkmanager --list 2>/dev/null | head -n 5 || true
       - name: Package Android (build check)
         run: CC=clang CXX=clang++ nsh package -v --target android
       - name: Verify Android artifact
@@ -254,7 +279,7 @@ jobs:
 
   ios:
     name: iOS simulator app
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: native-shell/setup-nsh@v1
