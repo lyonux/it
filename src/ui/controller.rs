@@ -14,7 +14,7 @@ use web_time::Instant;
 use crate::{
     core::{
         config::AppConfig,
-        engine::{Engine, EngineSnapshot},
+        engine::{Engine, EngineSnapshot, compress_off_thread},
         records::SpeedRecord,
         speed::SPEED_SAMPLE_INTERVAL,
         state::RunStatus,
@@ -23,22 +23,23 @@ use crate::{
         lifecycle::{LifecycleEvent, install_web_lifecycle},
         storage,
     },
+    ui::{
+        network_panel::{LimitKind, format_record_time},
+        toasts::{ToastHub, ToastKind},
+    },
 };
 
-/// 进入后台或被系统冻结而暂停时的提示；用户随后主动开始或继续，提示即清除。
+/// 进入后台或被系统冻结而暂停时的提示。
 const BACKGROUND_PAUSE_NOTICE: &str = "已进入后台，测速已暂停；返回后请主动继续";
 const FROZEN_PAUSE_NOTICE: &str = "受系统后台限制，测速已暂停；已保留有效测速数据";
 
-fn is_pause_notice(notice: &str) -> bool {
-    matches!(notice, BACKGROUND_PAUSE_NOTICE | FROZEN_PAUSE_NOTICE)
-}
+/// 保存成功后，保存按钮显示成功态的时长；只表示一下，不等同于提示的停留。
+const SAVED_FLASH: Duration = Duration::from_millis(128);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SelectionKind {
     Function,
     Address,
-    TrafficUnit,
-    BandwidthUnit,
     Record,
 }
 
@@ -50,6 +51,7 @@ pub enum DialogState {
     AddressManager,
     AddAddress,
     Selection(SelectionKind),
+    EditLimit(LimitKind),
 }
 
 #[derive(Clone)]
@@ -78,8 +80,10 @@ pub struct AppController {
     pub records: Signal<Vec<SpeedRecord>>,
     pub history: Signal<Option<SpeedRecord>>,
     pub dialog: Signal<DialogState>,
-    pub notice: Signal<Option<String>>,
+    pub toasts: ToastHub,
     pub saving_record: Signal<bool>,
+    /// 保存成功后短暂为真：保存按钮在这段时间里显示“已保存”。
+    pub saved_flash: Signal<bool>,
     pub deleting_record: Signal<bool>,
     pub resetting: Signal<bool>,
     pub loaded: Signal<bool>,
@@ -91,6 +95,9 @@ pub struct AppController {
     /// they outlive that panel (the history view replaces it).
     owner: Owner,
     config_writer: LatestConfigWriter,
+    /// 一个后台压缩任务在途时为真：同一时刻只跑一个。
+    compressing: Rc<Cell<bool>>,
+    saved_flash_timer: Rc<Cell<Option<Spawned<()>>>>,
 }
 
 impl AppController {
@@ -110,8 +117,9 @@ impl AppController {
             records: signal(Vec::new()),
             history: signal(None),
             dialog: signal(DialogState::None),
-            notice: signal(None),
+            toasts: ToastHub::new(),
             saving_record: signal(false),
+            saved_flash: signal(false),
             deleting_record: signal(false),
             resetting: signal(false),
             loaded: signal(false),
@@ -119,10 +127,12 @@ impl AppController {
             engine,
             owner,
             config_writer,
+            compressing: Rc::new(Cell::new(false)),
+            saved_flash_timer: Rc::new(Cell::new(None)),
         };
 
         {
-            let notice = controller.notice;
+            let controller = controller.clone();
             spawn(async move {
                 while wake_receiver.next().await.is_some() {
                     loop {
@@ -131,7 +141,7 @@ impl AppController {
                             break;
                         };
                         if let Err(error) = storage::save_config(&config).await {
-                            notice.set(Some(format!("配置未能保存：{error}")));
+                            controller.notify(ToastKind::Error, format!("配置未能保存：{error}"));
                         }
                     }
                 }
@@ -144,29 +154,31 @@ impl AppController {
                     Ok(Some((config, warnings))) => {
                         match controller.engine.update_config(config.clone()) {
                             Ok(()) => controller.config.set(config),
-                            Err(error) => controller
-                                .notice
-                                .set(Some(format!("配置读取失败，当前使用默认配置：{error}"))),
+                            Err(error) => controller.notify(
+                                ToastKind::Error,
+                                format!("配置读取失败，当前使用默认配置：{error}"),
+                            ),
                         }
                         if !warnings.is_empty() {
-                            controller.notice.set(Some(warnings.join("；")));
+                            controller.notify(ToastKind::Info, warnings.join("；"));
                         }
                     }
                     Ok(None) => {}
-                    Err(error) => controller
-                        .notice
-                        .set(Some(format!("配置读取失败，当前使用默认配置：{error}"))),
+                    Err(error) => controller.notify(
+                        ToastKind::Error,
+                        format!("配置读取失败，当前使用默认配置：{error}"),
+                    ),
                 }
                 match storage::load_records().await {
                     Ok(loaded) => {
                         controller.records.set(loaded.records);
                         if !loaded.warnings.is_empty() {
-                            controller.notice.set(Some(loaded.warnings.join("；")));
+                            controller.notify(ToastKind::Info, loaded.warnings.join("；"));
                         }
                     }
-                    Err(error) => controller
-                        .notice
-                        .set(Some(format!("测速记录读取失败：{error}"))),
+                    Err(error) => {
+                        controller.notify(ToastKind::Error, format!("测速记录读取失败：{error}"));
+                    }
                 }
                 controller.snapshot.set(controller.engine.snapshot());
                 controller.loaded.set(true);
@@ -188,14 +200,15 @@ impl AppController {
                 {
                     // 系统冻结期间无法执行代码；从最后一次有效刷新点停止计时。
                     controller.engine.pause_at(last_tick.get());
-                    controller.notice.set(Some(FROZEN_PAUSE_NOTICE.to_owned()));
+                    controller.notify(ToastKind::Info, FROZEN_PAUSE_NOTICE);
                 }
                 last_tick.set(now);
                 if let Some(error) = lifecycle_error.borrow_mut().take() {
-                    controller.notice.set(Some(error));
+                    controller.notify(ToastKind::Error, error);
                 }
                 controller.engine.sample();
                 controller.engine.reap_terminal();
+                controller.compress_if_needed();
                 controller.snapshot.set(controller.engine.snapshot());
             });
         }
@@ -216,8 +229,7 @@ impl AppController {
                                     .snapshot
                                     .set(lifecycle_controller.engine.snapshot());
                                 lifecycle_controller
-                                    .notice
-                                    .set(Some(BACKGROUND_PAUSE_NOTICE.to_owned()));
+                                    .notify(ToastKind::Info, BACKGROUND_PAUSE_NOTICE);
                             }
                         }
                         LifecycleEvent::Frozen => {
@@ -226,9 +238,7 @@ impl AppController {
                                 lifecycle_controller
                                     .snapshot
                                     .set(lifecycle_controller.engine.snapshot());
-                                lifecycle_controller
-                                    .notice
-                                    .set(Some(FROZEN_PAUSE_NOTICE.to_owned()));
+                                lifecycle_controller.notify(ToastKind::Info, FROZEN_PAUSE_NOTICE);
                             }
                         }
                         LifecycleEvent::Foreground => lifecycle_controller.refresh(),
@@ -249,9 +259,10 @@ impl AppController {
                 Ok(None) => {}
                 Err(error) => {
                     log::error!("页面生命周期监听安装失败：{error}");
-                    controller
-                        .notice
-                        .set(Some(format!("页面生命周期监听安装失败：{error}")));
+                    controller.notify(
+                        ToastKind::Error,
+                        format!("页面生命周期监听安装失败：{error}"),
+                    );
                 }
             }
         }
@@ -268,6 +279,11 @@ impl AppController {
         self.snapshot.set(self.engine.snapshot());
     }
 
+    /// 一条顶部提示；所有操作反馈都走这里。
+    pub fn notify(&self, kind: ToastKind, text: impl Into<String>) {
+        self.toasts.notify(kind, text);
+    }
+
     pub fn update_config(&self, update: impl FnOnce(&mut AppConfig)) -> Result<(), String> {
         let mut config = self.config.get();
         update(&mut config);
@@ -279,27 +295,56 @@ impl AppController {
         Ok(())
     }
 
+    /// 一次配置编辑：成功提示“{对象}已更新”，失败只提示原因。
+    pub fn edit_config(
+        &self,
+        object: &str,
+        update: impl FnOnce(&mut AppConfig),
+    ) -> Result<(), String> {
+        match self.update_config(update) {
+            Ok(()) => {
+                self.notify(ToastKind::Success, format!("{object}已更新"));
+                Ok(())
+            }
+            Err(error) => {
+                self.notify(ToastKind::Error, error.clone());
+                Err(error)
+            }
+        }
+    }
+
     pub fn start_or_pause(&self) {
         if self.snapshot.get().status == RunStatus::Running {
             // 磁盘保存或删除不得阻塞紧急暂停。
             self.engine.pause();
-        } else {
-            if !self.loaded.get() {
-                return;
-            }
+        } else if self.loaded.get() {
             match self.owner.run(|| self.engine.start(self.config.get())) {
-                Ok(()) => {
-                    // 测速已重新开始或继续，后台暂停的提示不再成立。
-                    if let Some(notice) = self.notice.get()
-                        && is_pause_notice(&notice)
-                    {
-                        self.notice.set(None);
-                    }
-                }
-                Err(error) => self.notice.set(Some(error)),
+                Ok(()) => {}
+                Err(error) => self.notify(ToastKind::Error, error),
             }
         }
         self.refresh();
+    }
+
+    /// 原始采样点超过阈值时发起一次后台压缩；任务回来时曲线已被重置或
+    /// 已被保存时的同步压缩收走的话，结果由采样器丢弃。
+    fn compress_if_needed(&self) {
+        if self.compressing.get() {
+            return;
+        }
+        let Some(input) = self.engine.compression_input() else {
+            return;
+        };
+        self.compressing.set(true);
+        let controller = self.clone();
+        self.spawn_owned(async move {
+            if let Some(result) = compress_off_thread(input).await
+                && controller.engine.apply_compressed(result)
+            {
+                controller.refresh();
+            }
+            controller.compressing.set(false);
+        });
     }
 
     pub fn save_current(&self) {
@@ -316,11 +361,13 @@ impl AppController {
             snapshot.stats,
             snapshot.status,
             snapshot.speed.samples.to_vec(),
+            snapshot.speed.envelope.to_vec(),
         );
         if !record.is_readable() {
-            self.notice.set(Some(
-                "首个有效采样尚未形成，请稍后保存；当前测速不受影响".to_owned(),
-            ));
+            self.notify(
+                ToastKind::Info,
+                "首个有效采样尚未形成，请稍后保存；当前测速不受影响",
+            );
             return;
         }
         self.saving_record.set(true);
@@ -335,22 +382,40 @@ impl AppController {
                             right.saved_at_unix_ms.cmp(&left.saved_at_unix_ms)
                         });
                     });
-                    controller
-                        .notice
-                        .set(Some("测速记录已保存；当前测速未改变".to_owned()));
+                    controller.saved_flash.set(true);
+                    let flash = controller.clone();
+                    if let Some(previous) = controller.saved_flash_timer.take() {
+                        previous.cancel();
+                    }
+                    let timer = controller
+                        .owner
+                        .run(|| set_timeout(SAVED_FLASH, move || flash.saved_flash.set(false)));
+                    controller.saved_flash_timer.set(Some(timer));
+                    controller.notify(
+                        ToastKind::Success,
+                        format!("已保存测速记录 {}", format_record_time(&record)),
+                    );
                 }
-                Err(error) => controller
-                    .notice
-                    .set(Some(format!("保存失败，当前测速数据仍保留：{error}"))),
+                Err(error) => controller.notify(
+                    ToastKind::Error,
+                    format!("保存失败，当前测速数据仍保留：{error}"),
+                ),
             }
             controller.saving_record.set(false);
         });
     }
 
+    /// 删除正在查看的记录。删掉后优先切换到下一条记录；没有下一条就切换到
+    /// 最后一条；记录列表空了就回到测速界面。
     pub fn confirm_delete_record(&self, record: SpeedRecord) {
         if self.deleting_record.get() {
             return;
         }
+        let index = self
+            .records
+            .get()
+            .iter()
+            .position(|item| item.id == record.id);
         self.deleting_record.set(true);
         let controller = self.clone();
         self.spawn_owned(async move {
@@ -364,17 +429,63 @@ impl AppController {
             if matches!(answer, Ok(result) if result.action.as_deref() == Some("delete")) {
                 match storage::delete_record(&record.id).await {
                     Ok(()) => {
+                        let viewing = controller
+                            .history
+                            .get()
+                            .is_some_and(|item| item.id == record.id);
                         controller
                             .records
                             .update(|records| records.retain(|item| item.id != record.id));
-                        if controller.history.get().as_ref().map(|item| &item.id)
-                            == Some(&record.id)
-                        {
-                            controller.history.set(None);
+                        if viewing {
+                            let records = controller.records.get();
+                            controller.history.set(
+                                index
+                                    .and_then(|index| records.get(index))
+                                    .or_else(|| records.last())
+                                    .cloned(),
+                            );
                         }
-                        controller.notice.set(Some("测速记录已删除".to_owned()));
+                        controller.notify(
+                            ToastKind::Success,
+                            format!("测速记录 {} 已删除", format_record_time(&record)),
+                        );
                     }
-                    Err(error) => controller.notice.set(Some(format!("删除失败：{error}"))),
+                    Err(error) => {
+                        controller.notify(ToastKind::Error, format!("删除失败：{error}"));
+                    }
+                }
+            }
+            controller.deleting_record.set(false);
+        });
+    }
+
+    pub fn confirm_delete_all_records(&self) {
+        if self.deleting_record.get() || self.records.get().is_empty() {
+            return;
+        }
+        self.deleting_record.set(true);
+        let controller = self.clone();
+        self.spawn_owned(async move {
+            let count = controller.records.get().len();
+            let answer = alert_dialog()
+                .title("删除所有测速记录？")
+                .description(format!(
+                    "将删除全部 {count} 条已保存记录，不影响当前测速和未保存数据。"
+                ))
+                .cancel("cancel", "取消")
+                .destructive("delete_all", "删除全部")
+                .show()
+                .await;
+            if matches!(answer, Ok(result) if result.action.as_deref() == Some("delete_all")) {
+                match storage::delete_all_records().await {
+                    Ok(()) => {
+                        controller.records.set(Vec::new());
+                        controller.history.set(None);
+                        controller.notify(ToastKind::Success, "所有记录已清空");
+                    }
+                    Err(error) => {
+                        controller.notify(ToastKind::Error, format!("删除失败：{error}"));
+                    }
                 }
             }
             controller.deleting_record.set(false);
@@ -405,9 +516,10 @@ impl AppController {
                 controller.persist_config(config);
                 controller.history.set(None);
                 controller.refresh();
-                controller.notice.set(Some(
-                    "当前页面已重置，历史记录与自定义地址已保留".to_owned(),
-                ));
+                controller.notify(
+                    ToastKind::Success,
+                    "当前页面已重置，历史记录与自定义地址已保留",
+                );
             }
             controller.resetting.set(false);
         });
@@ -419,12 +531,14 @@ impl AppController {
             Ok(address) => match self.update_config(|target| *target = config) {
                 Ok(()) => {
                     self.dialog.set(DialogState::None);
-                    self.notice
-                        .set(Some(format!("已添加测速地址“{}”", address.name)));
+                    self.notify(
+                        ToastKind::Success,
+                        format!("已添加测速地址“{}”", address.name),
+                    );
                 }
-                Err(error) => self.notice.set(Some(error)),
+                Err(error) => self.notify(ToastKind::Error, error),
             },
-            Err(error) => self.notice.set(Some(error)),
+            Err(error) => self.notify(ToastKind::Error, error),
         }
     }
 
@@ -432,12 +546,13 @@ impl AppController {
         let mut config = self.config.get();
         match config.delete_custom_address(&id) {
             Ok(address) => match self.update_config(|target| *target = config) {
-                Ok(()) => self
-                    .notice
-                    .set(Some(format!("已删除测速地址“{}”", address.name))),
-                Err(error) => self.notice.set(Some(error)),
+                Ok(()) => self.notify(
+                    ToastKind::Success,
+                    format!("已删除测速地址“{}”", address.name),
+                ),
+                Err(error) => self.notify(ToastKind::Error, error),
             },
-            Err(error) => self.notice.set(Some(error)),
+            Err(error) => self.notify(ToastKind::Error, error),
         }
     }
 
@@ -449,7 +564,7 @@ impl AppController {
 
     fn persist_config(&self, config: AppConfig) {
         if let Err(error) = self.config_writer.write(config) {
-            self.notice.set(Some(format!("配置未能保存：{error}")));
+            self.notify(ToastKind::Error, format!("配置未能保存：{error}"));
         }
     }
 }

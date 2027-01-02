@@ -14,8 +14,9 @@ use std::{
 };
 
 use common::{
-    PAUSE, RESUME, START, TestApp, answer_dialog, pause_round, start_app_in,
-    start_app_without_storage, start_round, wait_enabled, wait_for_dialog, wait_loaded,
+    PAUSE, RESUME, START, TestApp, answer_dialog, pause_round, set_limit, start_app_in,
+    start_app_paused_in, start_app_without_storage, start_round, wait_enabled, wait_for_dialog,
+    wait_for_text_starting, wait_for_texts_containing, wait_loaded,
 };
 use nsh_core::{Size, prelude::*};
 use nsh_testing::{DragOptions, Headless};
@@ -28,6 +29,8 @@ const MODE_FAIL: u8 = 1;
 const MODE_EMPTY: u8 = 2;
 /// The app's default thread count.
 const THREADS: usize = 8;
+/// A saved record as the picker names it: its save time.
+const RECORD_LABEL: &str = "text:/^\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2} UTC$/";
 
 struct TestServer {
     address: SocketAddr,
@@ -212,24 +215,23 @@ fn wait_for_requests(app: &mut Headless, server: &TestServer, target: usize) {
     );
 }
 
-/// The accumulated traffic as the page words it, "本轮累计有效流量：…".
+/// The traffic card's value: this round's accumulated bytes.
 fn traffic_text(app: &Headless) -> String {
     app.screen()
-        .texts()
+        .match_texts("label:本轮累计有效流量")
+        .unwrap()
         .into_iter()
-        .find(|text| text.starts_with("本轮累计有效流量："))
+        .next()
         .unwrap_or_else(|| {
             panic!(
                 "no accumulated traffic on screen: {:?}",
                 app.screen().texts()
             )
         })
-        .to_owned()
 }
 
 fn traffic_bytes(app: &Headless) -> u64 {
-    let text = traffic_text(app);
-    let amount = text.trim_start_matches("本轮累计有效流量：");
+    let amount = traffic_text(app);
     let (number, unit) = amount
         .split_once(' ')
         .unwrap_or_else(|| panic!("{amount} is not an amount"));
@@ -246,7 +248,7 @@ fn traffic_bytes(app: &Headless) -> u64 {
 /// Waits until the running round has counted its first bytes.
 fn wait_for_traffic(app: &mut Headless) -> u64 {
     for _ in 0..200 {
-        if !app.shows("本轮累计有效流量：-") {
+        if traffic_text(app) != "-" {
             return traffic_bytes(app);
         }
         app.wait(Duration::from_millis(50)).unwrap();
@@ -257,25 +259,159 @@ fn wait_for_traffic(app: &mut Headless) -> u64 {
     );
 }
 
+/// Waits for the traffic card to read `text`.
+fn wait_for_traffic_text(app: &mut Headless, text: &str) {
+    for _ in 0..100 {
+        if traffic_text(app) == text {
+            return;
+        }
+        app.wait(Duration::from_millis(50)).unwrap();
+    }
+    panic!(
+        "the traffic reads {:?}, not {text:?}; on screen: {:?}",
+        traffic_text(app),
+        app.screen().texts()
+    );
+}
+
+/// Saves the round, waits for the toast that names the record and returns
+/// that name.
 fn save_snapshot(app: &mut Headless) -> String {
     wait_enabled(app, "text:保存");
     app.press("text:保存").unwrap();
-    app.wait_for("text:测速记录已保存；当前测速未改变").unwrap();
-    traffic_text(app)
+    // The button's 128 ms success state is too brief for a real-time wait to
+    // catch; `saving_flashes_the_button_for_128_ms_while_the_toast_stays`
+    // reads it on a clock the test moves.
+    let toast = wait_for_text_starting(app, "已保存测速记录 ");
+    toast
+        .strip_prefix("已保存测速记录 ")
+        .unwrap_or_else(|| panic!("{toast} names no record"))
+        .to_owned()
+}
+
+/// Saves the round at the start of a fresh second and returns the record's
+/// name. Records are named by their save time to the second, so two saved in
+/// one second would share a name; waiting for the earlier save's toast to go
+/// and then for a second to begin keeps every save in a second of its own.
+fn save_in_a_new_second(app: &mut Headless) -> String {
+    wait_enabled(app, "text:保存");
+    // An earlier save's toast must be gone, or the new one could be missed
+    // for it.
+    let started = Instant::now();
+    while app
+        .screen()
+        .texts()
+        .iter()
+        .any(|text| text.starts_with("已保存测速记录 "))
+    {
+        assert!(
+            started.elapsed().as_millis() < 8_000,
+            "an earlier save's toast stayed; on screen: {:?}",
+            app.screen().texts()
+        );
+        app.wait(Duration::from_millis(50)).unwrap();
+    }
+    let millis_into_second = || nsh_core::time::unix_ms() as u64 % 1_000;
+    wait_until(app, 3_000, || millis_into_second() < 300);
+    app.press("text:保存").unwrap();
+    let toast = wait_for_text_starting(app, "已保存测速记录 ");
+    toast
+        .strip_prefix("已保存测速记录 ")
+        .unwrap_or_else(|| panic!("{toast} names no record"))
+        .to_owned()
+}
+
+/// The saved records as the picker lists them, newest first. Only the
+/// dialog's own options count: the trigger and a toast behind it name a
+/// record too.
+fn record_labels(app: &mut Headless) -> Vec<String> {
+    app.press("label:查看已保存测速记录").unwrap();
+    app.wait_for("text:已保存测速记录").unwrap();
+    let labels = app
+        .screen()
+        .match_texts(&format!("role:dialog >> {RECORD_LABEL}"))
+        .unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("text:已保存测速记录", Duration::from_secs(2))
+        .unwrap();
+    labels
 }
 
 /// Opens the newest saved record from the selection dialog.
 fn open_newest_record(app: &mut Headless) {
+    open_record(app, None);
+}
+
+/// Opens the saved record the picker calls `label` (the newest without one).
+fn open_record(app: &mut Headless, label: Option<&str>) {
     app.press("label:查看已保存测速记录").unwrap();
-    let timestamp = app
-        .screen()
+    app.wait_for("text:已保存测速记录").unwrap();
+    let label = label.map_or_else(
+        || {
+            app.screen()
+                .match_texts(&format!("role:dialog >> {RECORD_LABEL}"))
+                .unwrap()
+                .first()
+                .expect("a saved record in the opened dialog")
+                .clone()
+        },
+        str::to_owned,
+    );
+    app.press(format!("text:{label}").as_str()).unwrap();
+    app.wait_for("text:历史记录").unwrap();
+}
+
+/// Confirms deleting the record `label` being viewed and waits for its toast.
+fn delete_open_record(app: &mut Headless, label: &str) {
+    wait_enabled(app, "text:删除这条记录");
+    app.press("text:删除这条记录").unwrap();
+    let (_, _, buttons) = wait_for_dialog(app);
+    assert_eq!(buttons, ["取消", "删除"]);
+    answer_dialog(app, "删除");
+    app.wait_for(format!("text:测速记录 {label} 已删除").as_str())
+        .unwrap();
+    // The flow is over once the shared guard lets the delete button up again
+    // (on an empty list the page has returned to the round, where it is gone).
+    let started = Instant::now();
+    while app.screen().enabled("text:删除这条记录") == Ok(false) && app.shows("历史记录")
+    {
+        assert!(
+            started.elapsed().as_millis() < 5_000,
+            "the delete flow did not end; on screen: {:?}",
+            app.screen().texts()
+        );
+        app.wait(Duration::from_millis(50)).unwrap();
+    }
+}
+
+/// The speed card's value while a round ran at about 400 KiB/s: in KB/s,
+/// since the round never reached a megabyte per second.
+fn speed_value(app: &Headless, unit: &str) -> Option<f64> {
+    app.screen()
         .texts()
         .into_iter()
-        .find(|text| text.ends_with("UTC"))
-        .expect("a saved record in the opened dialog")
-        .to_owned();
-    app.press(format!("text:{timestamp}").as_str()).unwrap();
-    app.wait_for("text:历史记录").unwrap();
+        .find_map(|text| text.strip_suffix(&format!(" {unit}")))?
+        .parse()
+        .ok()
+}
+
+/// The bandwidth card's throughput, in whatever unit it chose.
+fn throughput(app: &Headless) -> Option<f64> {
+    let text = app
+        .screen()
+        .match_texts("label:实际吞吐")
+        .unwrap()
+        .remove(0);
+    if text == "-" {
+        return None;
+    }
+    Some(
+        text.split_once(' ')
+            .unwrap_or_else(|| panic!("{text} is not a rate"))
+            .0
+            .parse()
+            .unwrap(),
+    )
 }
 
 /// The history view's "累计 …" line.
@@ -324,17 +460,14 @@ fn loops_downloads_pauses_and_saves_an_immutable_history_snapshot() {
 
     let paused_traffic = traffic_text(&app);
     app.press("text:保存").unwrap();
-    app.wait_for("text:测速记录已保存；当前测速未改变").unwrap();
+    wait_for_text_starting(&mut app, "已保存测速记录 ");
     assert_eq!(traffic_text(&app), paused_traffic);
     assert!(app.shows("已暂停"));
 
     open_newest_record(&mut app);
     app.wait_for("text:返回当前测速").unwrap();
     assert!(
-        history_traffic(&app).starts_with(&format!(
-            "累计 {}",
-            paused_traffic.trim_start_matches("本轮累计有效流量：")
-        )),
+        history_traffic(&app).starts_with(&format!("累计 {paused_traffic}")),
         "{:?}",
         app.screen().texts()
     );
@@ -351,17 +484,19 @@ fn total_limit_stops_requests_and_confirmed_reset_preserves_custom_addresses() {
     let mut app = TestApp::start();
     app.answer_dialogs_myself();
     add_local_address(&mut app, &server, "本地受控节点");
-    app.press("label:总流量限制开关").unwrap();
-    wait_enabled(&mut app, "label:总流量数值");
-    app.clear("label:总流量数值").unwrap();
-    app.type_text("label:总流量数值", "1").unwrap();
-    app.press("label:总流量单位").unwrap();
-    app.press("label:KB").unwrap();
-    app.wait_for_gone("text:当前选中：GB", Duration::from_secs(2))
-        .unwrap();
-    start_round(&mut app);
+    set_limit(
+        &mut app,
+        "label:编辑总流量上限",
+        "label:总流量数值",
+        "1",
+        "label:总流量单位KB",
+    );
+    // A 1 KB limit is reached within the first window, so the round may end
+    // before "暂停测速" is ever drawn: wait for the end, not for the start.
+    wait_enabled(&mut app, START);
+    app.press(START).unwrap();
     app.wait_for("text:已达到流量上限").unwrap();
-    app.wait_for("text:本轮累计有效流量：1.00 KB").unwrap();
+    wait_for_traffic_text(&mut app, "1.00 KB");
 
     app.wait(Duration::from_millis(200)).unwrap();
     let stopped_at = server.request_count();
@@ -384,7 +519,7 @@ fn total_limit_stops_requests_and_confirmed_reset_preserves_custom_addresses() {
     assert_eq!(buttons, ["取消", "确认重置"]);
     answer_dialog(&mut app, "取消");
     app.wait_for("text:已达到流量上限").unwrap();
-    app.wait_for("text:本轮累计有效流量：1.00 KB").unwrap();
+    wait_for_traffic_text(&mut app, "1.00 KB");
     assert!(app.shows("本地受控节点"));
 
     // Confirming restores the defaults and keeps the custom address.
@@ -394,7 +529,8 @@ fn total_limit_stops_requests_and_confirmed_reset_preserves_custom_addresses() {
     answer_dialog(&mut app, "确认重置");
     app.wait_for("text:当前页面已重置，历史记录与自定义地址已保留")
         .unwrap();
-    app.wait_for("text:本轮累计有效流量：-").unwrap();
+    wait_for_traffic_text(&mut app, "-");
+    wait_for_texts_containing(&mut app, "/∞", 2);
     app.wait_for("text:Cloudflare Speed").unwrap();
     assert!(!app.shows("已达到流量上限"));
     app.press("label:编辑测速地址").unwrap();
@@ -413,11 +549,8 @@ fn resume_keeps_accumulated_results_and_saved_snapshots_stay_immutable() {
     let paused_bytes = traffic_bytes(&app);
     assert!(paused_bytes > 0);
 
-    let saved_traffic = save_snapshot(&mut app);
-    assert_eq!(
-        saved_traffic.trim_start_matches("本轮累计有效流量："),
-        traffic_text(&app).trim_start_matches("本轮累计有效流量：")
-    );
+    save_snapshot(&mut app);
+    let saved_traffic = traffic_text(&app);
 
     let before_resume = server.request_count();
     app.press(RESUME).unwrap();
@@ -432,10 +565,7 @@ fn resume_keeps_accumulated_results_and_saved_snapshots_stay_immutable() {
 
     open_newest_record(&mut app);
     assert!(
-        history_traffic(&app).starts_with(&format!(
-            "累计 {}",
-            saved_traffic.trim_start_matches("本轮累计有效流量：")
-        )),
+        history_traffic(&app).starts_with(&format!("累计 {saved_traffic}")),
         "{:?}",
         app.screen().texts()
     );
@@ -462,7 +592,7 @@ fn failed_requests_keep_statistics_and_restarting_continues_the_same_round() {
     app.wait_for("text:测速地址返回 HTTP 503").unwrap();
     assert!(traffic_bytes(&app) >= before_failure);
     assert!(app.screen().enabled("text:保存").unwrap());
-    assert_ne!(traffic_text(&app), "本轮累计有效流量：-");
+    assert_ne!(traffic_text(&app), "-");
 
     server.set_mode(MODE_OK);
     let before_restart = server.request_count();
@@ -483,7 +613,7 @@ fn empty_responses_fail_the_round_after_backoff_without_a_tight_loop() {
     start_round(&mut app);
     app.wait_for("text:测速地址返回了空响应正文").unwrap();
     app.wait_for("text:失败／中断").unwrap();
-    assert_eq!(traffic_text(&app), "本轮累计有效流量：-");
+    assert_eq!(traffic_text(&app), "-");
 
     // Longer than the first backoff: the round is over, nothing is retried.
     app.wait(Duration::from_millis(1500)).unwrap();
@@ -507,14 +637,14 @@ fn bandwidth_limit_is_shared_by_all_threads() {
     let limited = {
         let mut app = TestApp::start();
         add_local_address(&mut app, &server, "本地受控节点");
-        app.press("label:带宽限制开关").unwrap();
-        wait_enabled(&mut app, "label:带宽数值");
-        app.clear("label:带宽数值").unwrap();
-        app.type_text("label:带宽数值", "200").unwrap();
-        app.press("label:带宽单位").unwrap();
-        app.press("label:Kbit/s").unwrap();
-        app.wait_for_gone("text:当前选中：Mbit/s", Duration::from_secs(2))
-            .unwrap();
+        set_limit(
+            &mut app,
+            "label:编辑带宽上限",
+            "label:带宽数值",
+            "200",
+            "label:带宽单位Kbps",
+        );
+        app.wait_for("label:带宽上限值").unwrap();
         measure_download(&mut app, Duration::from_millis(1000))
     };
     assert!(
@@ -646,11 +776,13 @@ fn running_config_changes_apply_without_resetting_the_round() {
     // on. What was in flight under the old rate finishes first; then 1 Kbit/s
     // is 125 B/s for all workers together. The page shows bytes in steps of
     // up to 10 KiB here, which sets how finely this can be measured.
-    app.press("label:带宽限制开关").unwrap();
-    app.press("label:带宽单位").unwrap();
-    app.press("label:Kbit/s").unwrap();
-    app.wait_for_gone("text:当前选中：Mbit/s", Duration::from_secs(2))
-        .unwrap();
+    set_limit(
+        &mut app,
+        "label:编辑带宽上限",
+        "label:带宽数值",
+        "1",
+        "label:带宽单位Kbps",
+    );
     app.wait(Duration::from_millis(700)).unwrap();
     let limited = traffic_bytes(&app);
     app.wait(Duration::from_millis(1000)).unwrap();
@@ -663,12 +795,13 @@ fn running_config_changes_apply_without_resetting_the_round() {
     );
 
     // Lowering the total limit under what the round already used ends it.
-    app.press("label:总流量限制开关").unwrap();
-    wait_enabled(&mut app, "label:总流量数值");
-    app.clear("label:总流量数值").unwrap();
-    app.type_text("label:总流量数值", "1").unwrap();
-    app.press("label:总流量单位").unwrap();
-    app.press("label:KB").unwrap();
+    set_limit(
+        &mut app,
+        "label:编辑总流量上限",
+        "label:总流量数值",
+        "1",
+        "label:总流量单位KB",
+    );
     app.wait_for("text:已达到流量上限").unwrap();
     let at_limit = traffic_bytes(&app);
     assert!(
@@ -707,13 +840,13 @@ fn saving_and_viewing_history_while_running_does_not_interrupt_the_round() {
     // At least one sampling window closes before there is a chart to save.
     app.wait(Duration::from_millis(1200)).unwrap();
 
-    let saved = save_snapshot(&mut app);
+    save_snapshot(&mut app);
     let saved_bytes = traffic_bytes(&app);
     assert!(saved_bytes > 0);
     // The round was never paused for the save.
     app.wait_for(PAUSE).unwrap();
     app.wait(Duration::from_millis(300)).unwrap();
-    assert!(traffic_bytes(&app) >= saved_bytes, "{saved}");
+    assert!(traffic_bytes(&app) >= saved_bytes, "{saved_bytes}");
 
     let before_view = server.request_count();
     open_newest_record(&mut app);
@@ -734,9 +867,10 @@ fn saving_and_viewing_history_while_running_does_not_interrupt_the_round() {
     assert!(traffic_bytes(&app) > 0);
 }
 
-/// A record of the earlier schema, with no chart samples, stays readable.
+/// Records of earlier schemas stay readable: one with no chart at all, one
+/// with raw samples but no envelope.
 #[test]
-fn legacy_records_stay_readable_and_show_an_empty_chart() {
+fn legacy_records_stay_readable_and_show_what_they_have() {
     let dir = tempfile::tempdir().unwrap();
     {
         let database = redb::Database::create(dir.path().join("it.redb")).unwrap();
@@ -753,11 +887,34 @@ fn legacy_records_stay_readable_and_show_an_empty_chart() {
             },
             "config": {},
             "stats": {
+                "bytes": 4_194_304,
+                "active_ms": 2_000,
+                "average_bits_per_second": 16_777_216
+            },
+            "status": "Paused"
+        })
+        .to_string();
+        let sampled = serde_json::json!({
+            "schema_version": 2,
+            "id": "11111111-2222-4333-8444-666666666666",
+            "saved_at_unix_ms": 1_700_000_001_000_i64,
+            "address": {
+                "id": "cloudflare-speed",
+                "name": "Cloudflare Speed",
+                "url": "https://speed.cloudflare.com/__down?bytes=274877906944",
+                "built_in": true
+            },
+            "config": {},
+            "stats": {
                 "bytes": 1_024,
                 "active_ms": 2_000,
                 "average_bits_per_second": 4_096
             },
-            "status": "Paused"
+            "status": "Paused",
+            "speed_samples": [
+                {"recorded_at_unix_ms": 1_700_000_001_000_i64, "active_ms": 1_000, "bytes_per_second": 512},
+                {"recorded_at_unix_ms": 1_700_000_001_500_i64, "active_ms": 2_000, "bytes_per_second": 512}
+            ]
         })
         .to_string();
         let transaction = database.begin_write().unwrap();
@@ -769,6 +926,12 @@ fn legacy_records_stay_readable_and_show_an_empty_chart() {
                     legacy.as_str(),
                 )
                 .unwrap();
+            table
+                .insert(
+                    "record:11111111-2222-4333-8444-666666666666",
+                    sampled.as_str(),
+                )
+                .unwrap();
         }
         transaction.commit().unwrap();
     }
@@ -778,11 +941,23 @@ fn legacy_records_stay_readable_and_show_an_empty_chart() {
     let texts = app.screen().texts();
     assert!(
         !texts.iter().any(|text| text.contains("已隔离")),
-        "the legacy record was set aside: {texts:?}"
+        "an old record was set aside: {texts:?}"
     );
+    // The newer one has its samples: they are drawn as they were saved.
+    let labels = record_labels(&mut app);
+    assert_eq!(labels.len(), 2);
     open_newest_record(&mut app);
+    assert!(app.shows("速度图表"));
+    assert!(!app.shows("旧版记录未保存图表采样数据"));
+    app.press("text:返回当前测速").unwrap();
+    app.wait_for(START).unwrap();
+    // The oldest one has no chart and says so. Its average has no samples
+    // to derive a peak from, and still reads in megabytes, not a long
+    // string of bytes.
+    open_record(&mut app, Some(labels[1].as_str()));
     app.wait_for("text:旧版记录未保存图表采样数据，无法重绘曲线。")
         .unwrap();
+    assert!(app.shows("2.00 MB/s"), "{:?}", app.screen().texts());
     assert!(!app.shows("重置当前测速"));
     app.press("text:返回当前测速").unwrap();
     app.wait_for(START).unwrap();
@@ -798,7 +973,7 @@ fn deleting_a_record_requires_confirmation_and_persists_across_restart() {
     start_round(&mut app);
     wait_for_requests(&mut app, &server, 3);
     pause_round(&mut app);
-    save_snapshot(&mut app);
+    let label = save_snapshot(&mut app);
     open_newest_record(&mut app);
 
     // Backing out keeps the record.
@@ -811,10 +986,12 @@ fn deleting_a_record_requires_confirmation_and_persists_across_restart() {
     app.wait_for("text:历史记录").unwrap();
     wait_enabled(&mut app, "text:删除这条记录");
 
+    // Confirming removes it, says which one, and returns to the round.
     app.press("text:删除这条记录").unwrap();
     wait_for_dialog(&mut app);
     answer_dialog(&mut app, "删除");
-    app.wait_for("text:测速记录已删除").unwrap();
+    app.wait_for(format!("text:测速记录 {label} 已删除").as_str())
+        .unwrap();
     app.wait_for("text:暂无记录。产生有效测速结果后，可点击“保存”。")
         .unwrap();
     app.wait_for(RESUME).unwrap();
@@ -829,25 +1006,155 @@ fn deleting_a_record_requires_confirmation_and_persists_across_restart() {
     app.wait_for("text:本地受控节点").unwrap();
 }
 
+/// Deleting the record being viewed moves on to the next one, else the last
+/// one; with none left the page returns to the round. "删除所有记录" clears
+/// the rest after a confirmation.
+#[test]
+fn deleting_the_viewed_record_moves_on_and_deleting_all_clears_the_rest() {
+    let server = TestServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = start_app_in(dir.path());
+    app.answer_dialogs_myself();
+    add_local_address(&mut app, &server, "本地受控节点");
+    start_round(&mut app);
+    wait_for_requests(&mut app, &server, 3);
+    pause_round(&mut app);
+
+    // Three records, each saved in its own second (see `save_in_a_new_second`).
+    for _ in 0..3 {
+        save_in_a_new_second(&mut app);
+    }
+    let labels = record_labels(&mut app);
+    let [newest, middle, oldest] = &labels[..] else {
+        panic!("three records, {labels:?}")
+    };
+    assert!(newest != middle && middle != oldest, "{labels:?}");
+
+    // The oldest gone: the one after it in the list is now the last, and
+    // that is what shows.
+    open_record(&mut app, Some(oldest.as_str()));
+    delete_open_record(&mut app, oldest);
+    app.wait_for("text:历史记录").unwrap();
+    assert!(app.shows(middle), "{:?}", app.screen().texts());
+    assert!(!app.shows(oldest));
+
+    // The newest gone: the next one takes its place.
+    open_record(&mut app, Some(newest.as_str()));
+    delete_open_record(&mut app, newest);
+    app.wait_for("text:历史记录").unwrap();
+    assert!(app.shows(middle));
+    let remaining = record_labels(&mut app);
+    assert_eq!(
+        remaining.len(),
+        1,
+        "{remaining:?} after deleting {newest:?}"
+    );
+
+    // The last one gone: back to the round, with nothing left to delete.
+    delete_open_record(&mut app, middle);
+    app.wait_for("text:暂无记录。产生有效测速结果后，可点击“保存”。")
+        .unwrap();
+    app.wait_for(RESUME).unwrap();
+    assert!(!app.shows("历史记录"));
+    assert!(traffic_bytes(&app) > 0);
+    assert!(!app.screen().enabled("text:删除所有记录").unwrap());
+
+    // Two more records; deleting all of them asks first, and cancel keeps them.
+    save_in_a_new_second(&mut app);
+    save_in_a_new_second(&mut app);
+    wait_enabled(&mut app, "text:删除所有记录");
+    app.press("text:删除所有记录").unwrap();
+    let (title, message, buttons) = wait_for_dialog(&mut app);
+    assert_eq!(title.as_deref(), Some("删除所有测速记录？"));
+    let message = message.unwrap_or_default();
+    assert!(message.contains("全部 2 条"), "{message}");
+    assert!(message.contains("不影响当前测速"), "{message}");
+    assert_eq!(buttons, ["取消", "删除全部"]);
+    answer_dialog(&mut app, "取消");
+    wait_enabled(&mut app, "text:删除所有记录");
+    app.wait(Duration::from_millis(300)).unwrap();
+    assert_eq!(record_labels(&mut app).len(), 2);
+
+    app.press("text:删除所有记录").unwrap();
+    wait_for_dialog(&mut app);
+    answer_dialog(&mut app, "删除全部");
+    app.wait_for("text:所有记录已清空").unwrap();
+    app.wait_for("text:暂无记录。产生有效测速结果后，可点击“保存”。")
+        .unwrap();
+    assert!(!app.screen().enabled("text:删除所有记录").unwrap());
+    assert!(app.shows("已暂停"));
+    drop(app);
+
+    let mut app = start_app_in(dir.path());
+    wait_loaded(&mut app);
+    app.wait_for("text:暂无记录。产生有效测速结果后，可点击“保存”。")
+        .unwrap();
+}
+
+/// The speed unit adapts to the round and stays while it lasts; the
+/// bandwidth card shows the live throughput and keeps it when paused.
+#[test]
+fn speed_and_throughput_units_follow_the_round() {
+    let server = TestServer::start();
+    let mut app = TestApp::start();
+    app.answer_dialogs_myself();
+    add_local_address(&mut app, &server, "本地受控节点");
+    // About 400 KiB/s over eight threads: below a megabyte per second.
+    start_round(&mut app);
+    // The controlled node is slow to answer: wait for the first live window.
+    for _ in 0..160 {
+        if app.shows("实时速度") && speed_value(&app, "KB/s").is_some_and(|v| v > 100.0) {
+            break;
+        }
+        app.wait(Duration::from_millis(50)).unwrap();
+    }
+    assert!(app.shows("实时速度"));
+    assert!(
+        speed_value(&app, "KB/s").is_some_and(|v| v > 100.0),
+        "{:?}",
+        app.screen().texts()
+    );
+    assert!(app.shows("KB/s"), "the chart names the unit");
+    assert!(throughput(&app).unwrap() > 0.0);
+
+    pause_round(&mut app);
+    app.wait_for("text:平均速度").unwrap();
+    assert!(speed_value(&app, "KB/s").is_some_and(|v| v > 100.0));
+    // The throughput keeps its last live value.
+    assert!(
+        throughput(&app).unwrap() > 0.0,
+        "{:?}",
+        app.screen().texts()
+    );
+
+    // A new round starts over: the unit adapts again from bytes.
+    app.press("text:重置").unwrap();
+    wait_for_dialog(&mut app);
+    answer_dialog(&mut app, "确认重置");
+    app.wait_for("text:B/s").unwrap();
+    assert_eq!(traffic_text(&app), "-");
+    assert_eq!(throughput(&app), None);
+}
+
 #[test]
 fn restart_restores_custom_addresses_limits_and_records() {
     let server = TestServer::start();
     let dir = tempfile::tempdir().unwrap();
     let mut app = start_app_in(dir.path());
     add_local_address(&mut app, &server, "本地受控节点");
-    app.press("label:总流量限制开关").unwrap();
-    wait_enabled(&mut app, "label:总流量数值");
-    app.clear("label:总流量数值").unwrap();
-    app.type_text("label:总流量数值", "1").unwrap();
-    app.press("label:总流量单位").unwrap();
-    app.press("label:MB").unwrap();
-    app.wait_for_gone("text:当前选中：GB", Duration::from_secs(2))
-        .unwrap();
+    set_limit(
+        &mut app,
+        "label:编辑总流量上限",
+        "label:总流量数值",
+        "1",
+        "label:总流量单位MB",
+    );
     start_round(&mut app);
     wait_for_requests(&mut app, &server, 3);
     pause_round(&mut app);
     app.wait(Duration::from_millis(700)).unwrap();
-    let saved_traffic = save_snapshot(&mut app);
+    save_snapshot(&mut app);
+    let saved_traffic = traffic_text(&app);
     // The config writer is a task of its own: let it flush before closing.
     app.wait(Duration::from_millis(700)).unwrap();
     drop(app);
@@ -855,16 +1162,15 @@ fn restart_restores_custom_addresses_limits_and_records() {
     let mut app = start_app_in(dir.path());
     wait_loaded(&mut app);
     app.wait_for("text:本地受控节点").unwrap();
-    app.wait_for("text:MB").unwrap();
+    app.wait_for("label:总流量上限值").unwrap();
     assert!(!app.shows("历史记录"));
 
     open_newest_record(&mut app);
     let texts = app.screen().texts();
     assert!(
-        texts.iter().any(|text| text.starts_with(&format!(
-            "累计 {}",
-            saved_traffic.trim_start_matches("本轮累计有效流量：")
-        ))),
+        texts
+            .iter()
+            .any(|text| text.starts_with(&format!("累计 {saved_traffic}"))),
         "{texts:?}"
     );
     assert!(
@@ -880,6 +1186,48 @@ fn restart_restores_custom_addresses_limits_and_records() {
     );
     assert!(app.shows("速度图表"));
     assert!(!app.shows("旧版记录未保存图表采样数据"));
+}
+
+/// The save button's success state lasts 128 ms and no longer, while the
+/// toast naming the record stays: on a clock only the test moves, the
+/// timers are read to the millisecond.
+#[test]
+fn saving_flashes_the_button_for_128_ms_while_the_toast_stays() {
+    let server = TestServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = start_app_paused_in(dir.path());
+    wait_loaded(&mut app);
+    add_local_address(&mut app, &server, "本地受控节点");
+    // Bytes arrive in real time; the clock moves only when the test says so.
+    wait_enabled(&mut app, START);
+    app.press(START).unwrap();
+    wait_for_requests(&mut app, &server, 3);
+    app.run_for(Duration::from_millis(600)).unwrap();
+    wait_enabled(&mut app, "text:保存");
+
+    app.press("text:保存").unwrap();
+    app.wait_for("text:已保存").unwrap();
+    app.run_for(Duration::from_millis(100)).unwrap();
+    assert!(
+        app.shows("已保存"),
+        "the success state ended within 100 ms: {:?}",
+        app.screen().texts()
+    );
+    app.run_for(Duration::from_millis(40)).unwrap();
+    assert!(
+        !app.shows("已保存"),
+        "the success state outlived 140 ms: {:?}",
+        app.screen().texts()
+    );
+    assert!(app.shows("保存"));
+    assert!(
+        app.screen()
+            .texts()
+            .iter()
+            .any(|text| text.starts_with("已保存测速记录 ")),
+        "the toast went with the flash: {:?}",
+        app.screen().texts()
+    );
 }
 
 #[test]
@@ -898,6 +1246,7 @@ fn unavailable_storage_reports_save_failure_without_fake_records() {
         .unwrap();
     assert!(app.shows("暂无记录。产生有效测速结果后，可点击“保存”。"));
     assert_eq!(traffic_text(&app), before);
+    assert!(app.shows("保存"), "no success state for a failed save");
     assert!(app.shows("已暂停"));
     wait_enabled(&mut app, "text:保存");
 }

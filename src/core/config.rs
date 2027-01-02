@@ -93,13 +93,15 @@ impl DataUnit {
     }
 }
 
+/// 带宽单位。序列化名随展示名写作 `Kbps` 系列；旧配置与旧记录里的
+/// `Kbit/s` 系列仍按别名读取。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RateUnit {
-    #[serde(rename = "Kbit/s")]
+    #[serde(rename = "Kbps", alias = "Kbit/s")]
     Kbit,
-    #[serde(rename = "Mbit/s")]
+    #[serde(rename = "Mbps", alias = "Mbit/s")]
     Mbit,
-    #[serde(rename = "Gbit/s")]
+    #[serde(rename = "Gbps", alias = "Gbit/s")]
     Gbit,
 }
 
@@ -108,6 +110,14 @@ impl RateUnit {
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Kbit => "Kbps",
+            Self::Mbit => "Mbps",
+            Self::Gbit => "Gbps",
+        }
+    }
+
+    fn legacy_label(self) -> &'static str {
+        match self {
             Self::Kbit => "Kbit/s",
             Self::Mbit => "Mbit/s",
             Self::Gbit => "Gbit/s",
@@ -115,7 +125,9 @@ impl RateUnit {
     }
 
     pub fn from_label(label: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|unit| unit.label() == label)
+        Self::ALL
+            .into_iter()
+            .find(|unit| unit.label() == label || unit.legacy_label() == label)
     }
 
     fn multiplier(self) -> u128 {
@@ -371,6 +383,19 @@ mod tests {
             limit.value = invalid.to_owned();
             assert!(limit.as_bytes().is_err(), "should reject {invalid:?}");
         }
+    }
+
+    #[test]
+    fn rate_units_write_their_new_names_and_read_the_legacy_ones() {
+        assert_eq!(RateUnit::Mbit.label(), "Mbps");
+        assert_eq!(RateUnit::from_label("Mbps"), Some(RateUnit::Mbit));
+        assert_eq!(RateUnit::from_label("Mbit/s"), Some(RateUnit::Mbit));
+        assert_eq!(RateUnit::from_label("Kbit"), None);
+        assert_eq!(serde_json::to_string(&RateUnit::Gbit).unwrap(), "\"Gbps\"");
+        let legacy: BandwidthLimit =
+            serde_json::from_str(r#"{"enabled":true,"value":"200","unit":"Kbit/s"}"#).unwrap();
+        assert_eq!(legacy.unit, RateUnit::Kbit);
+        assert_eq!(legacy.as_bits_per_second(), Ok(Some(200_000)));
     }
 
     #[test]

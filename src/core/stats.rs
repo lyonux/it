@@ -105,10 +105,55 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
-pub fn format_mb_per_second(bytes_per_second: Option<u64>) -> String {
+/// 速度的展示单位，1024 进制；GB/s 是最大单位。
+pub const SPEED_UNITS: [&str; 4] = ["B/s", "KB/s", "MB/s", "GB/s"];
+const SPEED_UNIT_BYTES: [u64; 4] = [1, 1 << 10, 1 << 20, 1 << 30];
+
+/// 使 `bytes_per_second` 换算后不小于 1 的最大单位。
+pub fn speed_unit_for(bytes_per_second: u64) -> usize {
+    SPEED_UNIT_BYTES
+        .iter()
+        .rposition(|&scale| bytes_per_second >= scale)
+        .unwrap_or(0)
+}
+
+/// 单位 `unit` 对应的每秒字节数。
+pub fn speed_unit_scale(unit: usize) -> f64 {
+    SPEED_UNIT_BYTES[unit] as f64
+}
+
+/// 按给定单位格式化速度；没有有效数据时显示 `-`。
+pub fn format_speed(bytes_per_second: Option<u64>, unit: usize) -> String {
     bytes_per_second.map_or_else(
         || "-".to_owned(),
-        |value| format!("{:.2} MB/s", value as f64 / 1_000_000.0),
+        |value| {
+            format!(
+                "{:.2} {}",
+                value as f64 / SPEED_UNIT_BYTES[unit] as f64,
+                SPEED_UNITS[unit]
+            )
+        },
+    )
+}
+
+const RATE_UNITS: [&str; 4] = ["bps", "Kbps", "Mbps", "Gbps"];
+const RATE_UNIT_BITS: [u64; 4] = [1, 1_000, 1_000_000, 1_000_000_000];
+
+/// 按当前幅值自适应的比特速率，1000 进制。
+pub fn format_bits_per_second(bits_per_second: Option<u64>) -> String {
+    bits_per_second.map_or_else(
+        || "-".to_owned(),
+        |value| {
+            let unit = RATE_UNIT_BITS
+                .iter()
+                .rposition(|&scale| value >= scale)
+                .unwrap_or(0);
+            format!(
+                "{:.2} {}",
+                value as f64 / RATE_UNIT_BITS[unit] as f64,
+                RATE_UNITS[unit]
+            )
+        },
     )
 }
 
@@ -167,7 +212,22 @@ mod tests {
     }
 
     #[test]
-    fn formats_mb_per_second_and_computes_average_from_active_time() {
+    fn speed_units_adapt_to_the_magnitude_with_a_1024_base() {
+        assert_eq!(speed_unit_for(0), 0);
+        assert_eq!(speed_unit_for(1_023), 0);
+        assert_eq!(speed_unit_for(1_024), 1);
+        assert_eq!(speed_unit_for(1_048_575), 1);
+        assert_eq!(speed_unit_for(1_048_576), 2);
+        assert_eq!(speed_unit_for(u64::MAX), 3);
+        assert_eq!(format_speed(Some(512), 0), "512.00 B/s");
+        // The unit is fixed by the round: a lower value still shows in it.
+        assert_eq!(format_speed(Some(500_000), 2), "0.48 MB/s");
+        assert_eq!(format_speed(Some(0), 1), "0.00 KB/s");
+        assert_eq!(format_speed(None, 3), "-");
+    }
+
+    #[test]
+    fn average_speed_comes_from_active_time_and_rates_use_decimal_units() {
         let snapshot = StatsSnapshot {
             bytes: 2_500_000,
             active_ms: 2_000,
@@ -175,10 +235,13 @@ mod tests {
         };
         assert_eq!(snapshot.average_bytes_per_second(), Some(1_250_000));
         assert_eq!(
-            format_mb_per_second(snapshot.average_bytes_per_second()),
-            "1.25 MB/s"
+            format_speed(snapshot.average_bytes_per_second(), 2),
+            "1.19 MB/s"
         );
-        assert_eq!(format_mb_per_second(Some(0)), "0.00 MB/s");
-        assert_eq!(format_mb_per_second(None), "-");
+        assert_eq!(format_bits_per_second(Some(999)), "999.00 bps");
+        assert_eq!(format_bits_per_second(Some(2_250_000)), "2.25 Mbps");
+        assert_eq!(format_bits_per_second(Some(1_000_000_000)), "1.00 Gbps");
+        assert_eq!(format_bits_per_second(Some(0)), "0.00 bps");
+        assert_eq!(format_bits_per_second(None), "-");
     }
 }

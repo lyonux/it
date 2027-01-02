@@ -4,7 +4,7 @@ mod common;
 
 use std::time::Duration;
 
-use common::{START, TestApp, wait_loaded};
+use common::{START, TestApp, set_limit, wait_enabled, wait_for_texts_containing, wait_loaded};
 use nsh_core::{Size, prelude::*};
 use nsh_testing::DragOptions;
 
@@ -34,6 +34,25 @@ fn first_launch_shows_required_defaults() {
             .all(|text| !matches!(*text, "开始" | "继续" | "暂停")),
         "{texts:?}"
     );
+    // The helper texts the feedback asked to drop are gone.
+    for gone in ["测速中也可切换", "不虚构后台结果", "纵轴 MB/s"] {
+        assert!(
+            texts.iter().all(|text| !text.contains(gone)),
+            "{gone:?} is still shown: {texts:?}"
+        );
+    }
+    drop(texts);
+    // Both limits start unlimited, named after their card titles; a round
+    // that never ran shows no traffic or throughput, in bytes per second.
+    wait_for_texts_containing(&mut app, "/∞", 2);
+    assert!(app.shows("B/s"));
+    let traffic = app.screen().match_texts("label:本轮累计有效流量").unwrap();
+    assert_eq!(traffic, ["-"]);
+    let throughput = app.screen().match_texts("label:实际吞吐").unwrap();
+    assert_eq!(throughput, ["-"]);
+    // Deleting every record is offered, greyed out with nothing to delete.
+    assert!(app.shows("删除所有记录"));
+    assert!(!app.screen().enabled("text:删除所有记录").unwrap());
 }
 
 #[test]
@@ -70,6 +89,7 @@ fn custom_address_is_validated_and_added() {
         .unwrap();
     app.press("text:添加").unwrap();
     app.wait_for("text:本地节点").unwrap();
+    app.wait_for("text:已添加测速地址“本地节点”").unwrap();
 }
 
 #[test]
@@ -78,6 +98,7 @@ fn save_is_disabled_without_valid_results() {
     app.wait_for(START).unwrap();
     assert!(app.shows("暂无记录。产生有效测速结果后，可点击“保存”。"));
     assert!(!app.screen().enabled("text:保存").unwrap());
+    assert!(!app.screen().enabled("text:删除所有记录").unwrap());
 }
 
 /// Every single-choice control opens a dialog that names the current value,
@@ -108,49 +129,83 @@ fn selection_dialogs_show_the_current_value_and_only_change_it_on_choice() {
     app.wait_for_gone("text:当前选中：Cloudflare Speed", Duration::from_secs(2))
         .unwrap();
     app.wait_for("text:Cloudflare Speed").unwrap();
+    // Only choosing applies it, and says so.
     app.press("label:测速地址").unwrap();
     app.wait_for("text:当前选中：Cloudflare Speed").unwrap();
     app.press("label:Cachefly").unwrap();
     app.wait_for_gone("text:当前选中：Cloudflare Speed", Duration::from_secs(2))
         .unwrap();
     app.wait_for("text:Cachefly").unwrap();
-
-    // The traffic unit: GB stays until MB is chosen.
-    app.press("label:总流量限制开关").unwrap();
-    app.wait_for("label:总流量单位").unwrap();
-    app.press("label:总流量单位").unwrap();
-    app.wait_for("text:当前选中：GB").unwrap();
-    app.press("text:关闭").unwrap();
-    app.wait_for_gone("text:当前选中：GB", Duration::from_secs(2))
-        .unwrap();
-    app.press("label:总流量单位").unwrap();
-    app.wait_for("text:当前选中：GB").unwrap();
-    app.press("label:MB").unwrap();
-    app.wait_for_gone("text:当前选中：GB", Duration::from_secs(2))
-        .unwrap();
-    app.wait_for("text:MB").unwrap();
-    app.press("label:总流量单位").unwrap();
-    app.wait_for("text:当前选中：MB").unwrap();
-    app.press("text:关闭").unwrap();
-    app.wait_for_gone("text:当前选中：MB", Duration::from_secs(2))
-        .unwrap();
-
-    // The bandwidth unit.
-    app.press("label:带宽限制开关").unwrap();
-    app.press("label:带宽单位").unwrap();
-    app.wait_for("text:当前选中：Mbit/s").unwrap();
-    app.press("label:Kbit/s").unwrap();
-    app.wait_for_gone("text:当前选中：Mbit/s", Duration::from_secs(2))
-        .unwrap();
-    app.wait_for("text:Kbit/s").unwrap();
-    app.press("label:带宽单位").unwrap();
-    app.wait_for("text:当前选中：Kbit/s").unwrap();
-    app.press("text:关闭").unwrap();
-    app.wait_for_gone("text:当前选中：Kbit/s", Duration::from_secs(2))
-        .unwrap();
+    app.wait_for("text:测速地址已更新").unwrap();
 
     // None of it started a round.
     app.wait_for(START).unwrap();
+}
+
+/// The limit is edited in a dialog with a value box and a unit box side by
+/// side: an empty value means no limit, and nothing changes before "确定".
+#[test]
+fn edit_limit_dialog_sets_clears_and_keeps_limits() {
+    let mut app = start_app();
+    wait_loaded(&mut app);
+    app.set_viewport(Size::new(px(360.0), px(800.0))).unwrap();
+    app.wait(Duration::from_millis(150)).unwrap();
+    let number = "label:总流量数值";
+
+    // Cancelling leaves the unlimited state alone, typed value or not.
+    app.press("label:编辑总流量上限").unwrap();
+    app.wait_for("text:留空则无上限").unwrap();
+    app.type_text(number, "9").unwrap();
+    app.press("text:取消").unwrap();
+    app.wait_for_gone("text:确定", Duration::from_secs(2))
+        .unwrap();
+    wait_for_texts_containing(&mut app, "/∞", 2);
+    // So does the backdrop.
+    app.press("label:编辑总流量上限").unwrap();
+    app.wait_for("text:确定").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("text:确定", Duration::from_secs(2))
+        .unwrap();
+    wait_for_texts_containing(&mut app, "/∞", 2);
+
+    // A value and a unit apply together; the card title names the new limit.
+    set_limit(
+        &mut app,
+        "label:编辑总流量上限",
+        number,
+        "5",
+        "label:总流量单位MB",
+    );
+    app.wait_for("label:总流量上限值").unwrap();
+    app.wait_for("text:总流量上限已更新").unwrap();
+    wait_for_texts_containing(&mut app, "/∞", 1);
+
+    // The dialog reopens with what was set, and refuses a bad value in place.
+    app.press("label:编辑总流量上限").unwrap();
+    app.wait_for("text:确定").unwrap();
+    assert_eq!(app.screen().input_text(number).unwrap(), Some("5"));
+    app.clear(number).unwrap();
+    app.type_text(number, "abc").unwrap();
+    // The typed text reaches the value signal a frame later.
+    app.wait(Duration::from_millis(150)).unwrap();
+    app.press("text:确定").unwrap();
+    app.wait_for("text:请输入最多两位小数的正数").unwrap();
+    app.wait(Duration::from_millis(400)).unwrap();
+    assert!(app.shows("确定"), "a bad value closed the dialog");
+
+    // Cancelling there keeps the limit; leaving it empty means no limit.
+    app.press("text:取消").unwrap();
+    app.wait_for_gone("text:确定", Duration::from_secs(2))
+        .unwrap();
+    app.wait_for("label:总流量上限值").unwrap();
+    wait_for_texts_containing(&mut app, "/5MB", 1);
+    app.press("label:编辑总流量上限").unwrap();
+    wait_enabled(&mut app, number);
+    app.clear(number).unwrap();
+    app.press("text:确定").unwrap();
+    app.wait_for_gone("text:确定", Duration::from_secs(2))
+        .unwrap();
+    wait_for_texts_containing(&mut app, "/∞", 2);
 }
 
 /// “总流量”“速度”“带宽” are three equal columns on one row at every width,
@@ -159,9 +214,21 @@ fn selection_dialogs_show_the_current_value_and_only_change_it_on_choice() {
 fn metrics_stay_in_one_equal_row_at_every_width() {
     let mut app = start_app();
     wait_loaded(&mut app);
-    // Both limits on: the inputs and unit buttons then take part in the row.
-    app.press("label:总流量限制开关").unwrap();
-    app.press("label:带宽限制开关").unwrap();
+    // Both limits on: their titles then carry a limit after the name.
+    set_limit(
+        &mut app,
+        "label:编辑总流量上限",
+        "label:总流量数值",
+        "5",
+        "label:总流量单位MB",
+    );
+    set_limit(
+        &mut app,
+        "label:编辑带宽上限",
+        "label:带宽数值",
+        "200",
+        "label:带宽单位Kbps",
+    );
 
     for (width, height) in [(360.0, 800.0), (760.0, 900.0), (1280.0, 900.0)] {
         app.set_viewport(Size::new(px(width), px(height))).unwrap();
@@ -191,6 +258,15 @@ fn metrics_stay_in_one_equal_row_at_every_width() {
             traffic.bounds.top().0,
             speed.bounds.top().0,
             bandwidth.bounds.top().0
+        );
+        // One row, as tall as its tallest column: the cards end level.
+        let heights = [&traffic, &speed, &bandwidth]
+            .map(|column| column.bounds.bottom().0 - column.bounds.top().0);
+        assert!(
+            heights
+                .iter()
+                .all(|height| (height - heights[0]).abs() <= 0.5),
+            "{width} px: column heights {heights:?}"
         );
         // Three columns in order, inside the window.
         assert!(
@@ -225,11 +301,127 @@ fn metrics_stay_in_one_equal_row_at_every_width() {
                 "{width} px: {selector} spans {p_left}..{p_right}, its column {left}..{right}"
             );
         };
-        inside("label:总流量数值", (t_left, t_right));
-        inside("label:总流量单位", (t_left, t_right));
-        inside("label:带宽数值", (b_left, b_right));
-        inside("label:带宽单位", (b_left, b_right));
+        inside("label:编辑总流量上限", (t_left, t_right));
+        inside("label:本轮累计有效流量", (t_left, t_right));
+        inside("label:总流量上限值", (t_left, t_right));
+        inside("label:编辑带宽上限", (b_left, b_right));
+        inside("label:实际吞吐", (b_left, b_right));
+        inside("label:带宽上限值", (b_left, b_right));
+        // The limit never drops to a line of its own: it shares the title's
+        // line at every width.
+        for (title, limit) in [
+            ("text:总流量", "label:总流量上限值"),
+            ("text:带宽", "label:带宽上限值"),
+        ] {
+            let (title, limit) = (layout(title), layout(limit));
+            assert!(
+                limit.bounds.top().0 < title.bounds.bottom().0
+                    && limit.bounds.bottom().0 > title.bounds.top().0,
+                "{width} px: {limit:?} is not on the title's line {title:?}"
+            );
+        }
+        // The three titles are set in one size: one line height.
+        let title_heights = ["text:总流量", "text:平均速度", "text:带宽"].map(|title| {
+            let bounds = layout(title).bounds;
+            bounds.bottom().0 - bounds.top().0
+        });
+        assert!(
+            title_heights
+                .iter()
+                .all(|height| (height - title_heights[0]).abs() <= 0.5),
+            "{width} px: title heights {title_heights:?}"
+        );
     }
+}
+
+/// The round control is twice its former size, alone on its row and centered.
+#[test]
+fn control_button_is_large_and_centered_on_its_own_row() {
+    let mut app = start_app();
+    wait_loaded(&mut app);
+    app.set_viewport(Size::new(px(360.0), px(800.0))).unwrap();
+    app.wait(Duration::from_millis(150)).unwrap();
+
+    let control = app.screen().layout(START).unwrap().unwrap();
+    let (left, right) = (control.bounds.left().0, control.bounds.right().0);
+    assert!(
+        ((right - left) - 144.0).abs() <= 1.0,
+        "the control is {} pt wide",
+        right - left
+    );
+    assert!(
+        (left - (360.0 - right)).abs() <= 1.0,
+        "the control is off center: {left} pt left, {} pt right",
+        360.0 - right
+    );
+    // 保存 and 重置 sit below it, not beside it.
+    for below in ["text:保存", "text:重置"] {
+        let part = app.screen().layout(below).unwrap().unwrap();
+        assert!(
+            part.bounds.top().0 >= control.bounds.bottom().0,
+            "{below} shares the control's row"
+        );
+    }
+}
+
+/// Every edit is answered by a toast at the top; two stay, a third makes the
+/// oldest one leave, they go by themselves, and the page under them still
+/// takes clicks.
+#[test]
+fn toasts_keep_two_let_the_oldest_go_and_do_not_block_the_page() {
+    let mut app = start_app();
+    wait_loaded(&mut app);
+    app.set_viewport(Size::new(px(360.0), px(800.0))).unwrap();
+    app.wait(Duration::from_millis(150)).unwrap();
+
+    // Two edits, two toasts.
+    app.press("label:保持后台运行").unwrap();
+    app.wait_for("text:保持后台运行已更新").unwrap();
+    app.press("label:测速地址").unwrap();
+    app.press("label:Cachefly").unwrap();
+    app.wait_for("text:测速地址已更新").unwrap();
+    // A third: the oldest one fades out, the other two stay.
+    app.press("label:保持后台运行").unwrap();
+    app.wait(Duration::from_millis(700)).unwrap();
+    assert_eq!(app.screen().count("text:保持后台运行已更新").unwrap(), 1);
+    assert!(app.shows("测速地址已更新"));
+
+    // Each toast is a wide card centered at the very top, over the top bar
+    // (so it never covers the address controls below it), never a sliver
+    // squeezed by the stack's absolutely placed items.
+    let card = app
+        .screen()
+        .layout("label:测速地址已更新")
+        .unwrap()
+        .unwrap();
+    let (left, right) = (card.bounds.left().0, card.bounds.right().0);
+    assert!(
+        right - left > 240.0,
+        "the toast is {} pt wide at 360 px",
+        right - left
+    );
+    assert!(
+        (left - (360.0 - right)).abs() <= 1.0,
+        "the toast is off center: {left} pt left, {} pt right",
+        360.0 - right
+    );
+    assert!(
+        (card.bounds.top().0 - 12.0).abs() <= 1.0,
+        "the toast starts at {} instead of 12 pt from the top",
+        card.bounds.top().0
+    );
+    // A control under the overlay but beside the toasts still takes a press.
+    app.press("label:编辑带宽上限").unwrap();
+    app.wait_for("text:带宽上限").unwrap();
+    app.press("text:取消").unwrap();
+    app.wait_for_gone("text:取消", Duration::from_secs(2))
+        .unwrap();
+
+    // Five seconds each, then they are gone on their own.
+    for toast in ["text:保持后台运行已更新", "text:测速地址已更新"] {
+        app.wait_for_gone(toast, Duration::from_secs(7)).unwrap();
+    }
+    assert!(app.shows("关于"));
 }
 
 /// Dragging only previews the thread count; releasing applies it.
@@ -258,6 +450,7 @@ fn thread_slider_previews_while_dragging_and_applies_on_release() {
 
     app.drop_held().unwrap();
     app.wait_for("text:1 线程").unwrap();
+    app.wait_for("text:并发线程已更新").unwrap();
     app.wait(Duration::from_millis(300)).unwrap();
     assert!(
         app.screen()

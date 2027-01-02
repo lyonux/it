@@ -149,6 +149,11 @@ pub async fn delete_record(id: &str) -> Result<(), String> {
     platform::remove(&record_key(id)).await
 }
 
+/// 一次事务里删掉全部测速记录；配置与其他条目不动。
+pub async fn delete_all_records() -> Result<(), String> {
+    platform::remove_records().await
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 mod platform {
     use std::{path::PathBuf, sync::Mutex};
@@ -243,6 +248,26 @@ mod platform {
                 .map_err(|error| format!("本地删除未落盘：{error}"))
         }
 
+        fn remove_records(&self) -> Result<(), String> {
+            let database = self.open()?;
+            let transaction = database
+                .begin_write()
+                .map_err(|error| format!("无法启动本地删除事务：{error}"))?;
+            {
+                match transaction.open_table(TABLE) {
+                    Ok(mut table) => table
+                        .retain(|key: &str, _: &str| !key.starts_with(RECORD_PREFIX))
+                        .map_err(|error| format!("删除本地记录失败：{error}"))?,
+                    // 还没有写过任何东西的库没有表，也就没有记录可删。
+                    Err(redb::TableError::TableDoesNotExist(_)) => {}
+                    Err(error) => return Err(format!("无法打开本地数据表：{error}")),
+                }
+            }
+            transaction
+                .commit()
+                .map_err(|error| format!("本地删除未落盘：{error}"))
+        }
+
         fn record_values(&self) -> Result<Vec<String>, String> {
             let database = self.open()?;
             let transaction = database
@@ -297,6 +322,13 @@ mod platform {
             .map_err(|error| format!("本地删除任务失败：{error}"))?
     }
 
+    pub async fn remove_records() -> Result<(), String> {
+        let store = store()?;
+        nsh_core::element::blocking(move || serialized(|| store.remove_records()))
+            .await
+            .map_err(|error| format!("本地记录删除任务失败：{error}"))?
+    }
+
     pub async fn record_values() -> Result<Vec<String>, String> {
         let store = store()?;
         nsh_core::element::blocking(move || serialized(|| store.record_values()))
@@ -334,6 +366,7 @@ mod platform {
                     active_ms: 1_000,
                     bytes_per_second: 100,
                 }],
+                Vec::new(),
             )
         }
 
@@ -343,7 +376,39 @@ mod platform {
             // A first launch must not report a missing table as a failure.
             assert_eq!(store.get(CONFIG_KEY).unwrap(), None);
             assert_eq!(store.record_values().unwrap(), Vec::<String>::new());
+            // Nor must removing every record from it.
+            store.remove_records().unwrap();
             store.put(CONFIG_KEY, "{}".to_owned()).unwrap();
+            assert_eq!(store.get(CONFIG_KEY).unwrap(), Some("{}".to_owned()));
+        }
+
+        #[test]
+        fn removing_every_record_keeps_the_config() {
+            let (_directory, store) = test_store();
+            store.put(CONFIG_KEY, "{}".to_owned()).unwrap();
+            let first = record();
+            store
+                .put(
+                    &record_key(&first.id),
+                    serde_json::to_string(&first).unwrap(),
+                )
+                .unwrap();
+            let second = SpeedRecord::new(
+                456,
+                AppConfig::default(),
+                first.stats,
+                RunStatus::Paused,
+                first.speed_samples.clone(),
+                Vec::new(),
+            );
+            store
+                .put(
+                    &record_key(&second.id),
+                    serde_json::to_string(&second).unwrap(),
+                )
+                .unwrap();
+            store.remove_records().unwrap();
+            assert!(store.record_values().unwrap().is_empty());
             assert_eq!(store.get(CONFIG_KEY).unwrap(), Some("{}".to_owned()));
         }
 
@@ -463,6 +528,37 @@ mod platform {
         Ok(())
     }
 
+    /// 全部测速记录所在的键范围。
+    fn record_range() -> Result<KeyRange, String> {
+        KeyRange::bound(
+            &JsValue::from_str(RECORD_PREFIX),
+            &JsValue::from_str(&format!("{RECORD_PREFIX}\u{10FFFF}")),
+            Some(false),
+            Some(false),
+        )
+        .map_err(|error| format!("无法确定记录范围：{error}"))
+    }
+
+    pub async fn remove_records() -> Result<(), String> {
+        let database = database().await?;
+        let transaction = database
+            .transaction(&[STORE], TransactionMode::ReadWrite)
+            .map_err(|error| format!("无法启动记录删除事务：{error}"))?;
+        let store = transaction
+            .store(STORE)
+            .map_err(|error| format!("无法打开站点数据表：{error}"))?;
+        // One request on the transaction, as `record_values` makes.
+        store
+            .delete(JsValue::from(record_range()?))
+            .await
+            .map_err(|error| format!("站点记录删除失败：{error}"))?;
+        transaction
+            .done()
+            .await
+            .map_err(|error| format!("站点删除未提交：{error}"))?;
+        Ok(())
+    }
+
     pub async fn record_values() -> Result<Vec<String>, String> {
         let database = database().await?;
         let transaction = database
@@ -474,15 +570,8 @@ mod platform {
         // One request for every record: a browser commits an IndexedDB
         // transaction once one of its requests is answered and the app goes
         // on awaiting, so a second request on it fails.
-        let range = KeyRange::bound(
-            &JsValue::from_str(RECORD_PREFIX),
-            &JsValue::from_str(&format!("{RECORD_PREFIX}\u{10FFFF}")),
-            Some(false),
-            Some(false),
-        )
-        .map_err(|error| format!("无法确定记录范围：{error}"))?;
         let values = store
-            .get_all(Some(range), None)
+            .get_all(Some(record_range()?), None)
             .await
             .map_err(|error| format!("读取站点记录失败：{error}"))?;
         Ok(values

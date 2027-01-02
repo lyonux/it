@@ -1,10 +1,11 @@
-use nsh_base::{dialog, input, link, theme};
+use nsh_base::{button, dialog, input, link, theme};
 use nsh_core::prelude::*;
 
 use crate::{
     core::config::validate_address,
     ui::{
         controller::{AppController, DialogState},
+        network_panel::LimitKind,
         selection::selection_dialog,
         theme::{action_button, caption, section_title},
     },
@@ -40,6 +41,16 @@ pub fn dialogs(controller: AppController) -> impl IntoElement {
             {
                 let controller = controller.clone();
                 move || add_address_dialog(controller.clone())
+            },
+        ))
+        .child(when(
+            {
+                let controller = controller.clone();
+                move || matches!(controller.dialog.get(), DialogState::EditLimit(_))
+            },
+            {
+                let controller = controller.clone();
+                move || edit_limit_dialog(controller.clone())
             },
         ))
         .child(when(
@@ -261,6 +272,161 @@ fn add_address_dialog(controller: AppController) -> impl IntoElement {
                     )),
             ),
     )
+}
+
+/// 编辑总流量或带宽上限：左右并列的数值框与单位框。数值留空即无上限；
+/// 遮罩、Escape 和取消都只关闭弹窗，不改任何值。
+fn edit_limit_dialog(controller: AppController) -> impl IntoElement {
+    let kind = match controller.dialog.get() {
+        DialogState::EditLimit(kind) => kind,
+        _ => LimitKind::Traffic,
+    };
+    let config = controller.config.get();
+    let value = signal(if kind.enabled(&config) {
+        kind.value(&config)
+    } else {
+        String::new()
+    });
+    let unit = signal(kind.unit(&config));
+    let error = signal(None::<String>);
+    modal(
+        controller.clone(),
+        kind.object().to_owned(),
+        view()
+            .gap_3()
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        view().flex_1().min_w(px(0.0)).child(
+                            input()
+                                .value(value)
+                                .on_change(move |text: &str| {
+                                    error.set(None);
+                                    value.set(text.to_owned());
+                                })
+                                .placeholder("留空则无上限")
+                                .label(kind.value_label())
+                                .keyboard_type(KeyboardType::Decimal)
+                                .h_11()
+                                .px_3()
+                                .text_base()
+                                .rounded_lg()
+                                .border_1()
+                                .border_color(move || theme().input)
+                                .bg(move || theme().background),
+                        ),
+                    )
+                    .child(segmented_units(kind.unit_label(), kind.units(), unit)),
+            )
+            .child(when(
+                move || error.get().is_some(),
+                move || {
+                    text(move || error.get().unwrap_or_default())
+                        .text_sm()
+                        .text_color(move || theme().destructive)
+                },
+            ))
+            .child(caption(|| {
+                "测速中修改即时生效，不重置本轮结果。".to_owned()
+            }))
+            .child(
+                view()
+                    .flex_row()
+                    .gap_3()
+                    .child(action_button(
+                        || "取消".to_owned(),
+                        false,
+                        false,
+                        || false,
+                        {
+                            let controller = controller.clone();
+                            move || controller.dialog.set(DialogState::None)
+                        },
+                    ))
+                    .child(action_button(
+                        || "确定".to_owned(),
+                        true,
+                        false,
+                        || false,
+                        move || {
+                            let text = value.get();
+                            let text = text.trim();
+                            let mut config = controller.config.get();
+                            let limit = if text.is_empty() { None } else { Some(text) };
+                            if let Err(problem) = kind.apply(&mut config, limit, &unit.get()) {
+                                error.set(Some(problem));
+                                return;
+                            }
+                            if controller
+                                .edit_config(kind.object(), |target| *target = config)
+                                .is_ok()
+                            {
+                                controller.dialog.set(DialogState::None);
+                            }
+                        },
+                    )),
+            ),
+    )
+}
+
+/// 单位框：几个并排的单位按钮，点选即切换；弹窗关闭前不写入配置。
+fn segmented_units(
+    label: &'static str,
+    units: Vec<String>,
+    selected: Signal<String>,
+) -> impl IntoElement {
+    view()
+        .label(label)
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .h_11()
+        .px_1()
+        .rounded_lg()
+        .border_1()
+        .border_color(move || theme().input)
+        .bg(move || theme().background)
+        .child(units.into_iter().map(|unit| {
+            let shown = unit.clone();
+            let pressed = unit.clone();
+            let current = move || selected.get() == shown;
+            let current_bg = current.clone();
+            let current_fg = current.clone();
+            button()
+                .accessibility_label(format!("{label}{unit}"))
+                .on_press({
+                    let pressed = pressed.clone();
+                    move || selected.set(pressed.clone())
+                })
+                .h(px(34.0))
+                .px_2()
+                .items_center()
+                .justify_center()
+                .rounded(px(8.0))
+                .bg(move || {
+                    if current_bg() {
+                        theme().accent
+                    } else {
+                        theme().background
+                    }
+                })
+                .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
+                .child(
+                    text(unit.clone())
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || {
+                            if current_fg() {
+                                theme().accent_foreground
+                            } else {
+                                theme().muted_foreground
+                            }
+                        }),
+                )
+        }))
 }
 
 /// 所有弹层共用的模态容器：遮罩、Escape 和系统返回都只关闭弹层，不改任何值。

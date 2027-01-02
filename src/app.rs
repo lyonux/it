@@ -21,6 +21,8 @@ pub fn App() -> impl IntoElement {
                 .text_color(move || theme().foreground)
                 .child(top_bar(controller.clone()))
                 .child(scroll().flex_1().child(network_panel(controller.clone())))
+                // 固定在可视区顶部的提示栈，在弹层之下。
+                .child(controller.toasts.render())
                 .child(dialogs(controller.clone()))
         }
     };

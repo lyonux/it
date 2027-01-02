@@ -12,7 +12,7 @@ use crate::{
     core::{
         config::{AppConfig, MAX_THREADS},
         limiter::{READ_CHUNK_BYTES, RateLimiter, Reserve},
-        speed::SpeedSnapshot,
+        speed::{Compressed, CompressionInput, SpeedSnapshot, compress},
         state::{RunStatus, SpeedSession},
         stats::StatsSnapshot,
     },
@@ -88,13 +88,25 @@ impl Engine {
         snapshot_at(&lock(&self.shared), Instant::now())
     }
 
-    /// 保存前结算当前部分窗口（曲线为空时零头也成点），配置、统计和曲线来自
-    /// 同一个锁内切面。
+    /// 保存前结算当前部分窗口（曲线为空时零头也成点）；原始点超过阈值时
+    /// 就地压缩一次，记录写的是压缩后的包络。配置、统计和曲线来自同一个锁内切面。
     pub fn snapshot_for_save(&self) -> EngineSnapshot {
         let now = Instant::now();
         let mut shared = lock(&self.shared);
         shared.session.sample_for_save(now);
+        shared.session.speed.compress_now();
         snapshot_at(&shared, now)
+    }
+
+    /// 原始采样点超过阈值时的压缩输入；不够多时为 `None`。
+    pub fn compression_input(&self) -> Option<CompressionInput> {
+        lock(&self.shared).session.speed.compression_input()
+    }
+
+    /// 写回后台算好的压缩结果；过时的结果（重置之后、或已被就地压缩取代）
+    /// 由采样器丢弃，返回是否写入。
+    pub fn apply_compressed(&self, result: Compressed) -> bool {
+        lock(&self.shared).session.speed.apply_compressed(result)
     }
 
     pub fn sample(&self) {
@@ -465,6 +477,19 @@ fn lock(shared: &Arc<Mutex<Shared>>) -> MutexGuard<'_, Shared> {
     shared
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// 压缩的计算放到运行时的阻塞线程池上，不打断界面；WebAssembly 没有线程池，
+/// 几千个点的分桶在任务里直接算也只是一瞬间。
+pub async fn compress_off_thread(input: CompressionInput) -> Option<Compressed> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let result = nsh_core::element::blocking(move || compress(input))
+        .await
+        .ok()
+        .flatten();
+    #[cfg(target_arch = "wasm32")]
+    let result = compress(input);
+    result
 }
 
 async fn with_timeout<F>(future: F, duration: Duration) -> Result<F::Output, String>

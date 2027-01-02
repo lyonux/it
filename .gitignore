@@ -31,6 +31,6 @@ rustc-ice-*.txt
 .DS_Store
 
 # Other
-*REQUIREMENTS.md
+*REQUIREMENTS*.md
 *.miora
 searched-images

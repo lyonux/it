@@ -60,27 +60,28 @@ pub fn caption(value: impl Fn() -> String + 'static) -> impl IntoElement {
         .line_height(px(21.0))
 }
 
+/// [`caption`] 的排版，但只占一行：放不下时以省略号收尾，不换行。
+pub fn caption_one_line(value: impl Fn() -> String + 'static) -> impl IntoElement {
+    text(value)
+        .text_sm()
+        .text_color(move || theme().muted_foreground)
+        .truncate()
+}
+
+/// 分区标题，也是三张指标卡标题共用的排版（字号、字重、颜色只有这一处）。
 pub fn section_title(value: &'static str) -> impl IntoElement {
+    title_style(move || value.to_owned())
+}
+
+/// 会变的标题（速度卡在“平均速度／实时速度”之间切换）：排版与
+/// [`section_title`] 完全相同，换了文字也不换规格。
+pub fn live_title(value: impl Fn() -> String + 'static) -> impl IntoElement {
+    title_style(value)
+}
+
+fn title_style(value: impl Fn() -> String + 'static) -> impl IntoElement {
     text(value)
         .text_base()
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(move || theme().foreground)
-}
-
-pub fn notice(value: impl Fn() -> Option<String> + Clone + 'static) -> impl IntoElement {
-    let text_value = value.clone();
-    when(
-        move || value().is_some(),
-        move || {
-            let content = text_value.clone();
-            text(move || content().unwrap_or_default())
-                .w(relative(1.0))
-                .p_3()
-                .rounded_lg()
-                .bg(move || theme().accent)
-                .text_color(move || theme().accent_foreground)
-                .text_sm()
-                .line_height(px(21.0))
-        },
-    )
 }

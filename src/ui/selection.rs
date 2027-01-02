@@ -3,14 +3,11 @@
 use nsh_base::{button, theme};
 use nsh_core::prelude::*;
 
-use crate::{
-    core::config::{DataUnit, RateUnit},
-    ui::{
-        controller::{AppController, DialogState, SelectionKind},
-        dialogs::modal,
-        network_panel::format_record_time,
-        theme::{action_button, caption},
-    },
+use crate::ui::{
+    controller::{AppController, DialogState, SelectionKind},
+    dialogs::modal,
+    network_panel::format_record_time,
+    theme::{action_button, caption},
 };
 
 const CHEVRON_DOWN: ImageAsset = asset!("icons/chevron-down.svg");
@@ -34,41 +31,16 @@ pub fn selection_trigger(
     disabled: impl Fn() -> bool + 'static,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
-    trigger(label, accessibility_label, disabled, on_press, false)
-}
-
-/// 窄列里的单位选择：行为与标准触发器相同，只是高度和留白更紧凑。
-pub fn unit_trigger(
-    label: impl Fn() -> String + 'static,
-    accessibility_label: &'static str,
-    disabled: impl Fn() -> bool + 'static,
-    on_press: impl Fn() + 'static,
-) -> impl IntoElement {
-    trigger(label, accessibility_label, disabled, on_press, true)
-}
-
-fn trigger(
-    label: impl Fn() -> String + 'static,
-    accessibility_label: &'static str,
-    disabled: impl Fn() -> bool + 'static,
-    on_press: impl Fn() + 'static,
-    compact: bool,
-) -> impl IntoElement {
-    let (height, padding, gap, chevron) = if compact {
-        (40.0, 6.0, 4.0, 14.0)
-    } else {
-        (44.0, 12.0, 8.0, 18.0)
-    };
     button()
         .accessibility_label(accessibility_label)
         .disabled(disabled)
         .on_press(on_press)
-        .h(px(height))
+        .h(px(44.0))
         .w(relative(1.0))
         .flex_row()
         .items_center()
-        .gap(px(gap))
-        .px(px(padding))
+        .gap(px(8.0))
+        .px(px(12.0))
         .rounded_lg()
         .border_1()
         .border_color(move || theme().input)
@@ -78,7 +50,7 @@ fn trigger(
         .child(view().flex_1().min_w(px(0.0)).child(text(label)))
         .child(
             image(CHEVRON_DOWN)
-                .size(px(chevron))
+                .size(px(18.0))
                 .tint_color(move || theme().muted_foreground),
         )
 }
@@ -144,7 +116,6 @@ pub fn selection_dialog(controller: AppController) -> impl IntoElement {
 }
 
 fn selection_page(controller: &AppController, kind: SelectionKind) -> SelectionPage {
-    let config = controller.config.get();
     match kind {
         SelectionKind::Function => SelectionPage {
             title: "功能",
@@ -156,35 +127,15 @@ fn selection_page(controller: &AppController, kind: SelectionKind) -> SelectionP
         },
         SelectionKind::Address => SelectionPage {
             title: "测速地址",
-            current: config.selected_address().name,
-            options: config
+            current: controller.config.get().selected_address().name,
+            options: controller
+                .config
+                .get()
                 .all_addresses()
                 .into_iter()
                 .map(|address| SelectionOption {
                     id: address.id,
                     label: address.name,
-                })
-                .collect(),
-        },
-        SelectionKind::TrafficUnit => SelectionPage {
-            title: "总流量限制单位",
-            current: config.total_traffic.unit.label().to_owned(),
-            options: DataUnit::ALL
-                .into_iter()
-                .map(|unit| SelectionOption {
-                    id: unit.label().to_owned(),
-                    label: unit.label().to_owned(),
-                })
-                .collect(),
-        },
-        SelectionKind::BandwidthUnit => SelectionPage {
-            title: "带宽限制单位",
-            current: config.bandwidth.unit.label().to_owned(),
-            options: RateUnit::ALL
-                .into_iter()
-                .map(|unit| SelectionOption {
-                    id: unit.label().to_owned(),
-                    label: unit.label().to_owned(),
                 })
                 .collect(),
         },
@@ -209,17 +160,18 @@ fn selection_page(controller: &AppController, kind: SelectionKind) -> SelectionP
 
 /// 只有在这里才写入选中值；关闭、取消和遮罩都不经过此函数。
 fn apply_selection(controller: &AppController, kind: SelectionKind, id: &str) {
-    let result = match kind {
-        SelectionKind::Function => Ok(()),
+    match kind {
+        SelectionKind::Function => {}
         SelectionKind::Address => {
-            controller.update_config(|config| config.selected_address_id = id.to_owned())
+            if controller
+                .edit_config("测速地址", |config| {
+                    config.selected_address_id = id.to_owned()
+                })
+                .is_ok()
+            {
+                controller.dialog.set(DialogState::None);
+            }
         }
-        SelectionKind::TrafficUnit => controller.update_config(|config| {
-            config.total_traffic.unit = DataUnit::from_label(id).unwrap_or(DataUnit::GB)
-        }),
-        SelectionKind::BandwidthUnit => controller.update_config(|config| {
-            config.bandwidth.unit = RateUnit::from_label(id).unwrap_or(RateUnit::Mbit)
-        }),
         SelectionKind::Record => {
             let record = controller
                 .records
@@ -227,12 +179,8 @@ fn apply_selection(controller: &AppController, kind: SelectionKind, id: &str) {
                 .into_iter()
                 .find(|record| record.id == id);
             controller.history.set(record);
-            Ok(())
+            controller.dialog.set(DialogState::None);
         }
-    };
-    match result {
-        Ok(()) => controller.dialog.set(DialogState::None),
-        Err(error) => controller.notice.set(Some(error)),
     }
 }
 

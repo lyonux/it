@@ -4,7 +4,7 @@
 use std::{
     ops::{Deref, DerefMut},
     path::Path,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use nsh_engine::{EngineConfig, Root};
@@ -58,6 +58,20 @@ pub fn start_app_in(data_dir: &Path) -> Headless {
     .unwrap()
 }
 
+/// Starts the app keeping its data in `data_dir`, on a clock only the test's
+/// steps move (`pause_clock`, `run_for`): its timers can be read to the
+/// millisecond, and what shows for 128 ms cannot be missed.
+pub fn start_app_paused_in(data_dir: &Path) -> Headless {
+    let mut app = Headless::start(EngineConfig {
+        data_dir: Some(data_dir.to_path_buf()),
+        clock: nsh_engine::Clock::manual(SystemTime::now()),
+        ..EngineConfig::new(Root::of::<infra_tool::App>())
+    })
+    .unwrap();
+    app.pause_clock().unwrap();
+    app
+}
+
 /// Starts the app without any private directory, as on a host that offers no
 /// storage: every save must then fail where the user sees it.
 pub fn start_app_without_storage() -> Headless {
@@ -105,6 +119,77 @@ pub fn wait_enabled(app: &mut Headless, selector: &str) {
         "{selector} stayed disabled; on screen: {:?}",
         app.screen().texts()
     );
+}
+
+/// Waits until exactly `count` texts on screen equal `text`.
+pub fn wait_for_count(app: &mut Headless, selector: &str, count: usize) {
+    for _ in 0..100 {
+        if app.screen().count(selector).unwrap_or(0) == count {
+            return;
+        }
+        app.wait(Duration::from_millis(50)).unwrap();
+    }
+    panic!(
+        "{selector} is not shown {count} times; on screen: {:?}",
+        app.screen().texts()
+    );
+}
+
+/// Waits until exactly `count` texts on screen contain `part`.
+pub fn wait_for_texts_containing(app: &mut Headless, part: &str, count: usize) {
+    for _ in 0..100 {
+        let found = app
+            .screen()
+            .texts()
+            .into_iter()
+            .filter(|text| text.contains(part))
+            .count();
+        if found == count {
+            return;
+        }
+        app.wait(Duration::from_millis(50)).unwrap();
+    }
+    panic!(
+        "{part:?} is not in {count} texts; on screen: {:?}",
+        app.screen().texts()
+    );
+}
+
+/// Waits for a text that starts with `prefix` (a toast names its record) and
+/// returns it.
+pub fn wait_for_text_starting(app: &mut Headless, prefix: &str) -> String {
+    for _ in 0..100 {
+        if let Some(text) = app
+            .screen()
+            .texts()
+            .into_iter()
+            .find(|text| text.starts_with(prefix))
+        {
+            return text.to_owned();
+        }
+        app.wait(Duration::from_millis(50)).unwrap();
+    }
+    panic!(
+        "no text starts with {prefix:?}; on screen: {:?}",
+        app.screen().texts()
+    );
+}
+
+/// Sets a limit through its edit dialog: `edit` opens it, `number` is its
+/// value box and `unit` one of its unit buttons. An empty value means no limit.
+pub fn set_limit(app: &mut Headless, edit: &str, number: &str, value: &str, unit: &str) {
+    app.press(edit).unwrap();
+    wait_enabled(app, number);
+    app.clear(number).unwrap();
+    if !value.is_empty() {
+        app.type_text(number, value).unwrap();
+    }
+    app.press(unit).unwrap();
+    // The unit's highlight redraws before the next press is placed.
+    app.wait(Duration::from_millis(150)).unwrap();
+    app.press("text:确定").unwrap();
+    app.wait_for_gone("text:确定", Duration::from_secs(2))
+        .unwrap();
 }
 
 /// Waits for the first frame, then until the app finished reading its
