@@ -8,6 +8,8 @@ description = "IT（Infra Tool）：纯 Rust + Native Shell 的跨平台基础�
 publish = false
 
 [dependencies]
+# 本地时区（图表横轴按本地时间标注）；`clock` 提供各平台的 Local，wasm 端另需 `wasmbind`。
+chrono = { version = "0.4", default-features = false, features = ["clock", "wasmbind"] }
 env_logger = "0.11"
 futures-channel = "0.3"
 futures-util = { version = "0.3", features = ["io"] }

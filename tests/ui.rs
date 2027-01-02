@@ -560,14 +560,9 @@ fn toasts_keep_two_let_the_oldest_go_and_do_not_block_the_page() {
     assert!(app.shows("关于"));
 }
 
-/// Dragging only previews the thread count; releasing applies it.
-#[test]
-fn thread_slider_previews_while_dragging_and_applies_on_release() {
-    let mut app = start_app();
-    wait_loaded(&mut app);
-    app.set_viewport(Size::new(px(800.0), px(1000.0))).unwrap();
-    app.wait_for("text:8 线程").unwrap();
-
+/// Drags the thread slider to its lowest stop, checks the preview while the
+/// finger is down, releases, and waits for the confirmation to ask about 1.
+fn drag_threads_to_1_and_release(app: &mut TestApp) {
     app.drag_and_hold(
         "label:并发线程数",
         point(px(-600.0), px(0.0)),
@@ -583,16 +578,159 @@ fn thread_slider_previews_while_dragging_and_applies_on_release() {
         *preview, "8 线程（拖动中）",
         "the drag did not move the slider"
     );
-
     app.drop_held().unwrap();
-    app.wait_for("text:1 线程").unwrap();
-    app.wait_for("text:并发线程已更新").unwrap();
+    app.wait_for("text:线程数将调整为 1，确定生效？").unwrap();
+    app.wait_for("text:1 线程（待确认）").unwrap();
+}
+
+fn wait_for_threads(app: &mut TestApp, text: &str) {
+    app.wait_for_gone("text:线程数将调整为 1，确定生效？", Duration::from_secs(2))
+        .unwrap();
+    app.wait_for(text).unwrap();
+}
+
+/// Dragging only previews the thread count; releasing asks for confirmation,
+/// and only "确定" applies it. Everything else just closes the dialog.
+#[test]
+fn thread_slider_previews_then_confirms_before_applying() {
+    let mut app = start_app();
+    wait_loaded(&mut app);
+    app.set_viewport(Size::new(px(800.0), px(1000.0))).unwrap();
+    app.wait_for("text:8 线程").unwrap();
+
+    // While the question is up the slider shows the target, not 8, and the
+    // mask keeps the slider under it from being dragged again.
+    drag_threads_to_1_and_release(&mut app);
+    let error = app.press("label:并发线程数").unwrap_err();
+    assert!(error.contains("covered"), "{error}");
+
+    // 取消 keeps 8; the slider goes back to it; nothing was announced.
+    app.press("text:取消").unwrap();
+    wait_for_threads(&mut app, "text:8 线程");
+    assert!(!app.shows("线程数已更新"));
+
+    // So do Escape, the backdrop and the system back key.
+    drag_threads_to_1_and_release(&mut app);
+    app.press_key("escape").unwrap();
+    wait_for_threads(&mut app, "text:8 线程");
+
+    drag_threads_to_1_and_release(&mut app);
+    let backdrop = backdrop_view(&app, 800.0, 1000.0);
+    app.press_at(&backdrop, point(px(400.0), px(900.0)))
+        .unwrap();
+    wait_for_threads(&mut app, "text:8 线程");
+
+    drag_threads_to_1_and_release(&mut app);
+    app.back().unwrap();
+    wait_for_threads(&mut app, "text:8 线程");
+    assert!(!app.shows("线程数已更新"));
+
+    // 确定 applies it: the toast follows and the slider stays at 1.
+    drag_threads_to_1_and_release(&mut app);
+    app.press("text:确定").unwrap();
+    app.wait_for("text:线程数已更新").unwrap();
+    wait_for_threads(&mut app, "text:1 线程");
     app.wait(Duration::from_millis(300)).unwrap();
     assert!(
         app.screen()
             .texts()
             .iter()
-            .all(|text| !text.contains("拖动中")),
-        "the preview outlived the release"
+            .all(|text| !text.contains("待确认") && !text.contains("拖动中")),
+        "the confirmation outlived the release"
     );
+
+    // A drag that ends on the current value asks nothing and changes nothing.
+    app.drag(
+        "label:并发线程数",
+        point(px(2.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait(Duration::from_millis(300)).unwrap();
+    assert!(
+        app.shows("1 线程"),
+        "the unchanged drag changed something: {:?}",
+        app.screen().texts()
+    );
+    assert!(!app.shows("线程数将调整为 1，确定生效？"));
+    assert!(!app.shows("调整线程数"));
+}
+
+/// While an input has the focus, a press on another control reaches that
+/// control in the same press: a unit button switches the unit with the dialog
+/// open, and "确定" commits the draft and closes it, with no blur in between.
+#[test]
+fn controls_respond_in_the_same_press_while_an_input_has_the_focus() {
+    let mut app = start_app();
+    wait_loaded(&mut app);
+    app.set_viewport(Size::new(px(360.0), px(800.0))).unwrap();
+    app.wait(Duration::from_millis(150)).unwrap();
+    let number = "label:总流量数值";
+
+    app.press("label:编辑总流量上限").unwrap();
+    app.wait_for("text:确定").unwrap();
+    app.type_text(number, "5").unwrap();
+    app.wait(Duration::from_millis(150)).unwrap();
+    // The unit button takes the press; the dialog stays and the draft stays.
+    app.press("label:总流量单位GB").unwrap();
+    app.wait(Duration::from_millis(150)).unwrap();
+    assert!(
+        app.shows("确定"),
+        "the unit button closed the dialog: {:?}",
+        app.screen().texts()
+    );
+    assert_eq!(app.screen().input_text(number).unwrap(), Some("5"));
+    // "确定" in the same flow: the value applies with the unit chosen.
+    app.press("text:确定").unwrap();
+    app.wait_for("text:总流量上限已更新").unwrap();
+    app.wait_for_gone("text:确定", Duration::from_secs(2))
+        .unwrap();
+    wait_for_texts_containing(&mut app, "/5GB", 1);
+
+    // A bad draft is refused in place: the control's press is not swallowed
+    // either, the error shows and the limit is unchanged.
+    app.press("label:编辑总流量上限").unwrap();
+    app.wait_for("text:确定").unwrap();
+    assert_eq!(app.screen().input_text(number).unwrap(), Some("5"));
+    app.clear(number).unwrap();
+    app.type_text(number, "abc").unwrap();
+    app.wait(Duration::from_millis(150)).unwrap();
+    app.press("text:确定").unwrap();
+    app.wait_for("text:请输入最多两位小数的正数").unwrap();
+    assert!(app.shows("确定"), "a bad value closed the dialog");
+    wait_for_texts_containing(&mut app, "/5GB", 1);
+    app.press("text:取消").unwrap();
+    app.wait_for_gone("text:确定", Duration::from_secs(2))
+        .unwrap();
+}
+
+/// With the software keyboard up, the dialog keeps its buttons above the
+/// keyboard, so the one press that commits the draft can reach "确定".
+#[test]
+fn the_dialog_keeps_its_buttons_above_the_keyboard() {
+    let mut app = start_app();
+    wait_loaded(&mut app);
+    app.set_viewport(Size::new(px(390.0), px(844.0))).unwrap();
+    app.wait(Duration::from_millis(150)).unwrap();
+    app.press("label:编辑总流量上限").unwrap();
+    app.wait_for("text:确定").unwrap();
+    // As tall as a phone's keyboard; the dialog lifts by it.
+    app.set_environment("setKeyboardHeight(336)", |environment| {
+        environment.keyboard_height = px(336.0);
+    })
+    .unwrap();
+    app.wait(Duration::from_millis(150)).unwrap();
+    let keyboard_top = 844.0 - 336.0;
+    for selector in ["label:总流量数值", "text:取消", "text:确定"] {
+        let bounds = app.screen().layout(selector).unwrap().unwrap().bounds;
+        let bottom = bounds.origin.y.0 + bounds.size.height.0;
+        assert!(
+            bottom <= keyboard_top + 0.5,
+            "{selector} sits under the keyboard: bottom {bottom} > {keyboard_top}"
+        );
+    }
+    // The press still lands on "确定".
+    app.press("text:确定").unwrap();
+    app.wait_for_gone("text:确定", Duration::from_secs(2))
+        .unwrap();
 }

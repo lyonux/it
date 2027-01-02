@@ -63,6 +63,58 @@ pub fn dialogs(controller: AppController) -> impl IntoElement {
                 move || selection_dialog(controller.clone())
             },
         ))
+        .child(when(
+            {
+                let controller = controller.clone();
+                move || matches!(controller.dialog.get(), DialogState::ConfirmThreads(_))
+            },
+            {
+                let controller = controller.clone();
+                move || {
+                    let DialogState::ConfirmThreads(target) = controller.dialog.get() else {
+                        return view().into_element();
+                    };
+                    confirm_threads_dialog(controller.clone(), target).into_element()
+                }
+            },
+        ))
+}
+
+/// 并发线程滑块松开后的确认框：展示目标值，「确定」才生效。遮罩、Escape、系统
+/// 返回键与「取消」都只关闭弹窗，线程数保持原值，滑块随之回去。
+fn confirm_threads_dialog(controller: AppController, target: u32) -> impl IntoElement {
+    modal(
+        controller.clone(),
+        "调整线程数".to_owned(),
+        view()
+            .gap_3()
+            .child(text(format!("线程数将调整为 {target}，确定生效？")))
+            .child(caption(|| {
+                "测速中调整不重置本轮；取消则保持当前线程数。".to_owned()
+            }))
+            .child(
+                view()
+                    .flex_row()
+                    .gap_3()
+                    .child(action_button(
+                        || "取消".to_owned(),
+                        false,
+                        false,
+                        || false,
+                        {
+                            let controller = controller.clone();
+                            move || controller.dialog.set(DialogState::None)
+                        },
+                    ))
+                    .child(action_button(
+                        || "确定".to_owned(),
+                        true,
+                        false,
+                        || false,
+                        move || controller.confirm_threads(target),
+                    )),
+            ),
+    )
 }
 
 /// “关于”信息页：标题固定为“关于”，内容原样展示，不虚构作者信息。
@@ -427,6 +479,11 @@ fn segmented_units(
 }
 
 /// 所有弹层共用的模态容器：遮罩、Escape 和系统返回都只关闭弹层，不改任何值。
+///
+/// 触摸端输入框聚焦（输入法弹出）时：卡片让出键盘的高度，确定／取消不会被键盘
+/// 遮住；滚动区把被控件处理的点击照常送达控件，只有落在空白处的点击才收起输入法
+/// （NSH 的默认值会在输入法弹出时吞掉所有点击，只收键盘）。这样一次点击既提交了
+/// 输入框的草稿，也触发了被点控件的动作，不需要再点第二次。
 pub(crate) fn modal(
     controller: AppController,
     title: String,
@@ -445,25 +502,33 @@ pub(crate) fn modal(
             move || controller.dialog.set(DialogState::None)
         }))
         .child(
-            view()
-                .m(auto())
-                .mt_safe_area_plus(px(16.0))
-                .mb_safe_area_plus(px(16.0))
-                .w(relative(0.92))
-                .max_w(px(560.0))
-                .max_h(relative(1.0))
-                .flex_shrink(1.0)
-                .rounded(px(20.0))
-                .border_1()
-                .border_color(move || theme().border)
-                .bg(move || theme().card)
-                .shadow_xl()
-                .child(
-                    view()
-                        .p_5()
-                        .gap_4()
-                        .child(text(title).text_2xl().font_weight(FontWeight::SEMIBOLD))
-                        .child(scroll().flex_shrink(1.0).child(content)),
-                ),
+            // 输入法弹出时底部随键盘内缩，卡片留在键盘之上。
+            view().flex_1().pb_keyboard().child(
+                view()
+                    .m(auto())
+                    .mt_safe_area_plus(px(16.0))
+                    .mb_safe_area_plus(px(16.0))
+                    .w(relative(0.92))
+                    .max_w(px(560.0))
+                    .max_h(relative(1.0))
+                    .flex_shrink(1.0)
+                    .rounded(px(20.0))
+                    .border_1()
+                    .border_color(move || theme().border)
+                    .bg(move || theme().card)
+                    .shadow_xl()
+                    .child(
+                        view()
+                            .p_5()
+                            .gap_4()
+                            .child(text(title).text_2xl().font_weight(FontWeight::SEMIBOLD))
+                            .child(
+                                scroll()
+                                    .keyboard_taps(KeyboardTaps::Handled)
+                                    .flex_shrink(1.0)
+                                    .child(content),
+                            ),
+                    ),
+            ),
         )
 }

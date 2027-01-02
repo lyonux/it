@@ -52,6 +52,8 @@ pub enum DialogState {
     AddAddress,
     Selection(SelectionKind),
     EditLimit(LimitKind),
+    /// 并发线程滑块松开后等待确认的目标值；关闭即放弃，滑块回到当前值。
+    ConfirmThreads(u32),
 }
 
 #[derive(Clone)]
@@ -91,7 +93,7 @@ pub struct AppController {
     pub deleting_record: Signal<bool>,
     pub resetting: Signal<bool>,
     pub loaded: Signal<bool>,
-    /// 拖动并发线程滑块时的预览值；释放后才写入正式配置。
+    /// 拖动并发线程滑块时的预览值；松开后交给确认弹窗，确定才写入正式配置。
     pub thread_preview: Signal<Option<u32>>,
     engine: Engine,
     /// The application's owner: engine workers and the storage flows started
@@ -323,6 +325,14 @@ impl AppController {
                 Err(error)
             }
         }
+    }
+
+    /// 确认把并发线程数改为 `threads`：只有点「确定」才走到这里。成败都以顶部提示
+    /// 反馈，弹窗随即关闭；失败时配置仍是原值，滑块回去。
+    pub fn confirm_threads(&self, threads: u32) {
+        self.edit_config("线程数", |config| config.threads = threads)
+            .ok();
+        self.dialog.set(DialogState::None);
     }
 
     pub fn start_or_pause(&self) {

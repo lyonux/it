@@ -129,6 +129,20 @@ fn address_editor(controller: AppController) -> impl IntoElement {
 
 fn thread_editor(controller: AppController) -> impl IntoElement {
     let preview = controller.thread_preview;
+    let shown_value = {
+        let controller = controller.clone();
+        // 拖动中跟随预览，确认框开着时停在目标值，其余时候是当前生效值：取消后
+        // 弹窗一关，滑块自己回到原位。
+        move || SliderValue::Single(shown_threads(&controller) as f64)
+    };
+    let shown_text = {
+        let controller = controller.clone();
+        move || match (preview.get(), controller.dialog.get()) {
+            (Some(value), _) => format!("{value} 线程（拖动中）"),
+            (None, DialogState::ConfirmThreads(target)) => format!("{target} 线程（待确认）"),
+            (None, _) => format!("{} 线程", controller.config.get().threads),
+        }
+    };
     card(
         view()
             .gap_3()
@@ -139,23 +153,14 @@ fn thread_editor(controller: AppController) -> impl IntoElement {
                     .justify_between()
                     .child(section_title("并发线程"))
                     .child(
-                        text(move || {
-                            // 拖动中只显示预览，并说明它尚未生效。
-                            match preview.get() {
-                                Some(value) => format!("{value} 线程（拖动中）"),
-                                None => format!("{} 线程", controller.config.get().threads),
-                            }
-                        })
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .tabular_nums(),
+                        text(shown_text)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .tabular_nums(),
                     ),
             )
             .child(
                 slider()
-                    .value({
-                        let controller = controller.clone();
-                        move || SliderValue::Single(controller.config.get().threads as f64)
-                    })
+                    .value(shown_value)
                     .min(1.0)
                     .max(128.0)
                     .step(1.0)
@@ -164,19 +169,19 @@ fn thread_editor(controller: AppController) -> impl IntoElement {
                         move || !controller.loaded.get()
                     })
                     .accessibility_label("并发线程数")
-                    // 拖动中只更新预览；释放（或一次键盘步进结束）才提交。
+                    // 拖动中只更新预览；释放（或一次键盘步进结束）交给确认框，
+                    // 目标值与当前值相同（含拖回原位）时不弹、不改。
                     .on_change(move |next: &SliderValue| {
                         preview.set(Some(slider_threads(next)));
                     })
                     .on_change_end({
                         let controller = controller.clone();
                         move |next: &SliderValue| {
+                            let target = slider_threads(next);
                             controller.thread_preview.set(None);
-                            controller
-                                .edit_config("并发线程", |config| {
-                                    config.threads = slider_threads(next)
-                                })
-                                .ok();
+                            if target != controller.config.get().threads {
+                                controller.dialog.set(DialogState::ConfirmThreads(target));
+                            }
                         }
                     })
                     .track_style(|s| s.h_8().flex_1().justify_center().px_2())
@@ -195,9 +200,20 @@ fn thread_editor(controller: AppController) -> impl IntoElement {
                     }),
             )
             .child(caption(|| {
-                "1～128，默认 8；拖动时仅预览，松开后生效，测速中调整不重置本轮。".to_owned()
+                "1～128，默认 8；拖动时仅预览，松开后确认生效，测速中调整不重置本轮。".to_owned()
             })),
     )
+}
+
+/// 滑块此刻显示的线程数：拖动预览、确认中的目标值，否则是当前生效值。
+fn shown_threads(controller: &AppController) -> u32 {
+    if let Some(value) = controller.thread_preview.get() {
+        return value;
+    }
+    match controller.dialog.get() {
+        DialogState::ConfirmThreads(target) => target,
+        _ => controller.config.get().threads,
+    }
 }
 
 fn slider_threads(value: &SliderValue) -> u32 {
@@ -950,15 +966,10 @@ fn history_panel(controller: AppController) -> impl IntoElement {
     let data = CurveData {
         envelope: record.envelope.clone().into(),
         samples: record.speed_samples.clone().into(),
-        // 这一页的主数值是平均速度，单位按它来选；旧版记录没有峰值可依，
-        // 也照样读成 MB/s 而不是一长串 B/s。
+        // 这一页的主数值是平均速度，单位按它来选。
         unit: speed_unit_for(record.stats.average_bytes_per_second().unwrap_or(0)),
     };
-    let empty = record.speed_samples.is_empty() && record.envelope.is_empty();
-    let not_empty = {
-        let data = data.clone();
-        move || !(data.envelope.is_empty() && data.samples.is_empty())
-    };
+    // 能进列表的记录都有图表数据：旧格式的记录在加载时就被跳过了。
     let chart = {
         let data = data.clone();
         move || {
@@ -1034,11 +1045,7 @@ fn history_panel(controller: AppController) -> impl IntoElement {
                     let data = data.clone();
                     move || data.unit_label().to_owned()
                 }))
-                .child(when(
-                    move || empty,
-                    || chart_empty("旧版记录未保存图表采样数据，无法重绘曲线。"),
-                ))
-                .child(when(not_empty, chart)),
+                .child(dynamic(chart)),
         ))
         .child(action_button(
             || "返回当前测速".to_owned(),

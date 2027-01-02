@@ -1,6 +1,6 @@
 use crate::core::{
     config::AppConfig,
-    records::{RecordLoad, SpeedRecord},
+    records::{RECORD_SCHEMA_VERSION, RecordLoad, SpeedRecord, stored_schema_version},
 };
 
 const CONFIG_KEY: &str = "config";
@@ -120,11 +120,15 @@ pub async fn load_records() -> Result<RecordLoad, String> {
     let values = platform::record_values().await?;
     let mut loaded = RecordLoad::default();
     for raw in values {
+        // 其他版本的记录不迁移、不兼容读取，也不提示：原样留在存储里。
+        if stored_schema_version(&raw).is_some_and(|version| version != RECORD_SCHEMA_VERSION) {
+            continue;
+        }
         match serde_json::from_str::<SpeedRecord>(&raw) {
             Ok(record) if record.is_readable() => loaded.records.push(record),
             Ok(_) => loaded
                 .warnings
-                .push("已隔离一条版本不兼容或内容不完整的记录".to_owned()),
+                .push("已隔离一条内容不完整的记录".to_owned()),
             Err(error) => loaded
                 .warnings
                 .push(format!("已隔离一条无法解析的测速记录（{error}）")),
@@ -363,7 +367,6 @@ mod platform {
                 RunStatus::Paused,
                 vec![SpeedSample {
                     recorded_at_unix_ms: 123,
-                    active_ms: 1_000,
                     bytes_per_second: 100,
                 }],
                 Vec::new(),

@@ -727,8 +727,21 @@ fn running_config_changes_apply_without_resetting_the_round() {
         "the thread count changed before the slider was released"
     );
 
-    // Released: the extra workers finish their response and stop.
+    // Released: a confirmation asks about 1, and until it is answered the
+    // eight workers are still at their posts.
     app.drop_held().unwrap();
+    app.wait_for("text:线程数将调整为 1，确定生效？").unwrap();
+    app.wait_for("text:1 线程（待确认）").unwrap();
+    second.reset_peak();
+    app.wait(Duration::from_millis(400)).unwrap();
+    assert!(
+        second.max_active() >= 2,
+        "the thread count changed before the slider's change was confirmed"
+    );
+
+    // Confirmed: the extra workers finish their response and stop.
+    app.press("text:确定").unwrap();
+    app.wait_for("text:线程数已更新").unwrap();
     app.wait_for("text:1 线程").unwrap();
     // The requests already in flight when the count dropped run to their end
     // (about 100 ms each); only what starts after that shows the new count.
@@ -744,7 +757,7 @@ fn running_config_changes_apply_without_resetting_the_round() {
 
     // Raised again: only the missing workers are added. The slider's name
     // is its thumb, which sits at the lowest value: a drag to the right
-    // raises the count.
+    // raises the count, confirmed in the dialog that follows.
     let before_raise = traffic_bytes(&app);
     app.drag(
         "label:并发线程数",
@@ -752,6 +765,8 @@ fn running_config_changes_apply_without_resetting_the_round() {
         DragOptions::default(),
     )
     .unwrap();
+    app.wait_for("text:调整线程数").unwrap();
+    app.press("text:确定").unwrap();
     wait_until(&mut app, 3_000, || second.active_connections() >= 3);
     app.wait_for(PAUSE).unwrap();
     assert!(traffic_bytes(&app) >= before_raise);
@@ -867,71 +882,92 @@ fn saving_and_viewing_history_while_running_does_not_interrupt_the_round() {
     assert!(traffic_bytes(&app) > 0);
 }
 
-/// Records of earlier schemas stay readable: one with no chart at all, one
-/// with raw samples but no envelope.
+/// Records of earlier schemas are not read, not migrated and not reported:
+/// they are skipped silently, and left where they were on disk.
 #[test]
-fn legacy_records_stay_readable_and_show_what_they_have() {
+fn old_format_records_are_skipped_silently_and_left_in_place() {
     let dir = tempfile::tempdir().unwrap();
-    {
-        let database = redb::Database::create(dir.path().join("it.redb")).unwrap();
-        let table: redb::TableDefinition<&str, &str> = redb::TableDefinition::new("entries");
-        let legacy = serde_json::json!({
-            "schema_version": 1,
-            "id": "11111111-2222-4333-8444-555555555555",
-            "saved_at_unix_ms": 1_700_000_000_000_i64,
-            "address": {
-                "id": "cloudflare-speed",
-                "name": "Cloudflare Speed",
-                "url": "https://speed.cloudflare.com/__down?bytes=274877906944",
-                "built_in": true
-            },
-            "config": {},
-            "stats": {
-                "bytes": 4_194_304,
-                "active_ms": 2_000,
-                "average_bits_per_second": 16_777_216
-            },
-            "status": "Paused"
-        })
-        .to_string();
-        let sampled = serde_json::json!({
-            "schema_version": 2,
-            "id": "11111111-2222-4333-8444-666666666666",
-            "saved_at_unix_ms": 1_700_000_001_000_i64,
-            "address": {
-                "id": "cloudflare-speed",
-                "name": "Cloudflare Speed",
-                "url": "https://speed.cloudflare.com/__down?bytes=274877906944",
-                "built_in": true
-            },
-            "config": {},
-            "stats": {
-                "bytes": 1_024,
-                "active_ms": 2_000,
-                "average_bits_per_second": 4_096
-            },
-            "status": "Paused",
-            "speed_samples": [
+    let address = serde_json::json!({
+        "id": "cloudflare-speed",
+        "name": "Cloudflare Speed",
+        "url": "https://speed.cloudflare.com/__down?bytes=274877906944",
+        "built_in": true
+    });
+    let stats = serde_json::json!({
+        "bytes": 1_024,
+        "active_ms": 2_000,
+        "average_bits_per_second": 4_096
+    });
+    let record =
+        |schema_version: u64, tail: &str, saved_at_unix_ms: i64, chart: serde_json::Value| {
+            let mut record = serde_json::json!({
+                "schema_version": schema_version,
+                "id": format!("11111111-2222-4333-8444-{tail}"),
+                "saved_at_unix_ms": saved_at_unix_ms,
+                "address": address,
+                "config": {},
+                "stats": stats,
+                "status": "Paused"
+            });
+            for (key, value) in chart.as_object().unwrap() {
+                record[key.as_str()] = value.clone();
+            }
+            record.to_string()
+        };
+    let stored = [
+        // Schema 1: no chart data at all.
+        record(1, "555555555555", 1_700_000_000_000, serde_json::json!({})),
+        // Schema 2: raw samples keyed by effective time.
+        record(
+            2,
+            "666666666666",
+            1_700_000_001_000,
+            serde_json::json!({"speed_samples": [
                 {"recorded_at_unix_ms": 1_700_000_001_000_i64, "active_ms": 1_000, "bytes_per_second": 512},
                 {"recorded_at_unix_ms": 1_700_000_001_500_i64, "active_ms": 2_000, "bytes_per_second": 512}
-            ]
-        })
-        .to_string();
+            ]}),
+        ),
+        // Schema 3: an envelope and a raw tail, both keyed by effective time.
+        record(
+            3,
+            "777777777777",
+            1_700_000_002_000,
+            serde_json::json!({
+                "envelope": [{"active_ms": 500, "upper": 600, "lower": 500}],
+                "speed_samples": [
+                    {"recorded_at_unix_ms": 1_700_000_002_000_i64, "active_ms": 1_000, "bytes_per_second": 512}
+                ]
+            }),
+        ),
+        // The current schema: timestamps only.
+        record(
+            4,
+            "888888888888",
+            1_700_000_003_000,
+            serde_json::json!({
+                "envelope": [],
+                "speed_samples": [
+                    {"recorded_at_unix_ms": 1_700_000_003_000_i64, "bytes_per_second": 512},
+                    {"recorded_at_unix_ms": 1_700_000_003_500_i64, "bytes_per_second": 512}
+                ]
+            }),
+        ),
+    ];
+    let table: redb::TableDefinition<&str, &str> = redb::TableDefinition::new("entries");
+    {
+        let database = redb::Database::create(dir.path().join("it.redb")).unwrap();
         let transaction = database.begin_write().unwrap();
         {
             let mut table = transaction.open_table(table).unwrap();
-            table
-                .insert(
-                    "record:11111111-2222-4333-8444-555555555555",
-                    legacy.as_str(),
-                )
-                .unwrap();
-            table
-                .insert(
-                    "record:11111111-2222-4333-8444-666666666666",
-                    sampled.as_str(),
-                )
-                .unwrap();
+            for raw in &stored {
+                let id = serde_json::from_str::<serde_json::Value>(raw).unwrap()["id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                table
+                    .insert(format!("record:{id}").as_str(), raw.as_str())
+                    .unwrap();
+            }
         }
         transaction.commit().unwrap();
     }
@@ -941,26 +977,42 @@ fn legacy_records_stay_readable_and_show_what_they_have() {
     let texts = app.screen().texts();
     assert!(
         !texts.iter().any(|text| text.contains("已隔离")),
-        "an old record was set aside: {texts:?}"
+        "an old record was reported: {texts:?}"
     );
-    // The newer one has its samples: they are drawn as they were saved.
+    // Only the current record is listed, and its chart is drawn as saved.
     let labels = record_labels(&mut app);
-    assert_eq!(labels.len(), 2);
+    assert_eq!(labels, ["2023-11-14 22:13:23 UTC"]);
     open_newest_record(&mut app);
     assert!(app.shows("速度图表"));
     assert!(!app.shows("旧版记录未保存图表采样数据"));
     app.press("text:返回当前测速").unwrap();
     app.wait_for(START).unwrap();
-    // The oldest one has no chart and says so. Its average has no samples
-    // to derive a peak from, and still reads in megabytes, not a long
-    // string of bytes.
-    open_record(&mut app, Some(labels[1].as_str()));
-    app.wait_for("text:旧版记录未保存图表采样数据，无法重绘曲线。")
-        .unwrap();
-    assert!(app.shows("2.00 MB/s"), "{:?}", app.screen().texts());
-    assert!(!app.shows("重置当前测速"));
-    app.press("text:返回当前测速").unwrap();
-    app.wait_for(START).unwrap();
+    drop(app);
+    // Nothing was deleted or rewritten: all four are still on disk.
+    let database = redb::Database::open(dir.path().join("it.redb")).unwrap();
+    let mut keys = Vec::new();
+    {
+        let read = redb::ReadableDatabase::begin_read(&database).unwrap();
+        let table = read.open_table(table).unwrap();
+        for entry in redb::ReadableTable::iter(&table).unwrap() {
+            let (key, value) = entry.unwrap();
+            let key = key.value().to_owned();
+            if key.starts_with("record:") {
+                let raw: serde_json::Value = serde_json::from_str(value.value()).unwrap();
+                keys.push((key, raw["schema_version"].as_u64().unwrap()));
+            }
+        }
+    }
+    keys.sort();
+    assert_eq!(
+        keys,
+        [
+            ("record:11111111-2222-4333-8444-555555555555".to_owned(), 1),
+            ("record:11111111-2222-4333-8444-666666666666".to_owned(), 2),
+            ("record:11111111-2222-4333-8444-777777777777".to_owned(), 3),
+            ("record:11111111-2222-4333-8444-888888888888".to_owned(), 4),
+        ]
+    );
 }
 
 #[test]
@@ -1185,7 +1237,6 @@ fn restart_restores_custom_addresses_limits_and_records() {
         "{texts:?}"
     );
     assert!(app.shows("速度图表"));
-    assert!(!app.shows("旧版记录未保存图表采样数据"));
 }
 
 /// The save button's success state lasts 128 ms and no longer, while the

@@ -19,10 +19,16 @@ pub fn App() -> impl IntoElement {
                 .bg(move || theme().background)
                 .text_color(move || theme().foreground)
                 .child(top_bar(controller.clone()))
-                .child(scroll().flex_1().child(dynamic({
-                    let controller = controller.clone();
-                    move || controller.feature.get().panel(controller.clone())
-                })))
+                // 键盘弹出时，被控件处理的点击照常送达控件（与弹层同一规则）。
+                .child(
+                    scroll()
+                        .keyboard_taps(KeyboardTaps::Handled)
+                        .flex_1()
+                        .child(dynamic({
+                            let controller = controller.clone();
+                            move || controller.feature.get().panel(controller.clone())
+                        })),
+                )
                 // 固定在可视区顶部的提示栈，在弹层之下。
                 .child(controller.toasts.render())
                 .child(dialogs(controller.clone()))
