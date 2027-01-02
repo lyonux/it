@@ -25,6 +25,7 @@ use crate::{
     },
     ui::{
         network_panel::{LimitKind, format_record_time},
+        sidebar::Feature,
         toasts::{ToastHub, ToastKind},
     },
 };
@@ -38,7 +39,6 @@ const SAVED_FLASH: Duration = Duration::from_millis(128);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SelectionKind {
-    Function,
     Address,
     Record,
 }
@@ -47,7 +47,7 @@ pub enum SelectionKind {
 pub enum DialogState {
     #[default]
     None,
-    Info(String),
+    About,
     AddressManager,
     AddAddress,
     Selection(SelectionKind),
@@ -79,6 +79,10 @@ pub struct AppController {
     pub snapshot: Signal<EngineSnapshot>,
     pub records: Signal<Vec<SpeedRecord>>,
     pub history: Signal<Option<SpeedRecord>>,
+    /// 当前显示的功能页面；顶栏显示它的名称。
+    pub feature: Signal<Feature>,
+    /// 左侧导航抽屉是否展开。
+    pub drawer_open: Signal<bool>,
     pub dialog: Signal<DialogState>,
     pub toasts: ToastHub,
     pub saving_record: Signal<bool>,
@@ -116,6 +120,8 @@ impl AppController {
             snapshot: signal(engine.snapshot()),
             records: signal(Vec::new()),
             history: signal(None),
+            feature: signal(Feature::NetworkPanel),
+            drawer_open: signal(false),
             dialog: signal(DialogState::None),
             toasts: ToastHub::new(),
             saving_record: signal(false),
@@ -282,6 +288,12 @@ impl AppController {
     /// 一条顶部提示；所有操作反馈都走这里。
     pub fn notify(&self, kind: ToastKind, text: impl Into<String>) {
         self.toasts.notify(kind, text);
+    }
+
+    /// 切到功能 `feature` 的页面并收起抽屉；点当前功能也一样收起。
+    pub fn select_feature(&self, feature: Feature) {
+        self.feature.set(feature);
+        self.drawer_open.set(false);
     }
 
     pub fn update_config(&self, update: impl FnOnce(&mut AppConfig)) -> Result<(), String> {

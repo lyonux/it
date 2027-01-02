@@ -78,8 +78,9 @@ pub fn selection_dialog(controller: AppController) -> impl IntoElement {
     let has_options = !options.is_empty();
     let current_label = current.clone();
     let list_controller = controller.clone();
-    // An empty option list never renders the list, so the kind is known there.
-    let list_kind = kind.unwrap_or(SelectionKind::Function);
+    // An empty option list never renders the list; this only names a kind
+    // for the closure when none is open.
+    let list_kind = kind.unwrap_or(SelectionKind::Address);
     modal(
         controller.clone(),
         title.to_owned(),
@@ -117,14 +118,6 @@ pub fn selection_dialog(controller: AppController) -> impl IntoElement {
 
 fn selection_page(controller: &AppController, kind: SelectionKind) -> SelectionPage {
     match kind {
-        SelectionKind::Function => SelectionPage {
-            title: "功能",
-            current: "网络面板".to_owned(),
-            options: vec![SelectionOption {
-                id: "network".to_owned(),
-                label: "网络面板".to_owned(),
-            }],
-        },
         SelectionKind::Address => SelectionPage {
             title: "测速地址",
             current: controller.config.get().selected_address().name,
@@ -161,7 +154,6 @@ fn selection_page(controller: &AppController, kind: SelectionKind) -> SelectionP
 /// 只有在这里才写入选中值；关闭、取消和遮罩都不经过此函数。
 fn apply_selection(controller: &AppController, kind: SelectionKind, id: &str) {
     match kind {
-        SelectionKind::Function => {}
         SelectionKind::Address => {
             if controller
                 .edit_config("测速地址", |config| {

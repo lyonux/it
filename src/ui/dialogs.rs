@@ -16,11 +16,11 @@ pub fn dialogs(controller: AppController) -> impl IntoElement {
         .child(when(
             {
                 let controller = controller.clone();
-                move || matches!(controller.dialog.get(), DialogState::Info(_))
+                move || controller.dialog.get() == DialogState::About
             },
             {
                 let controller = controller.clone();
-                move || info_dialog(controller.clone())
+                move || about_dialog(controller.clone())
             },
         ))
         .child(when(
@@ -65,14 +65,11 @@ pub fn dialogs(controller: AppController) -> impl IntoElement {
         ))
 }
 
-fn info_dialog(controller: AppController) -> impl IntoElement {
-    let title = match controller.dialog.get() {
-        DialogState::Info(title) => title,
-        _ => "IT".to_owned(),
-    };
+/// “关于”信息页：标题固定为“关于”，内容原样展示，不虚构作者信息。
+fn about_dialog(controller: AppController) -> impl IntoElement {
     modal(
         controller.clone(),
-        title,
+        "关于".to_owned(),
         view()
             .gap_4()
             .child(

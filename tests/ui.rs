@@ -5,8 +5,8 @@ mod common;
 use std::time::Duration;
 
 use common::{START, TestApp, set_limit, wait_enabled, wait_for_texts_containing, wait_loaded};
-use nsh_core::{Size, prelude::*};
-use nsh_testing::DragOptions;
+use nsh_core::{Size, ViewKind, prelude::*};
+use nsh_testing::{DragOptions, LayoutNode};
 
 fn start_app() -> TestApp {
     TestApp::start()
@@ -55,19 +55,162 @@ fn first_launch_shows_required_defaults() {
     assert!(!app.screen().enabled("text:删除所有记录").unwrap());
 }
 
+/// The top bar has the menu icon on the left, the current feature's name
+/// in the middle as plain text, and "关于" on the right: "关于" is the only
+/// way in to the information, and pressing the name does nothing.
 #[test]
-fn it_and_about_show_the_same_information() {
+fn about_shows_the_information_and_the_top_bar_has_no_it_entry() {
     let mut app = start_app();
-    app.wait_for(START).unwrap();
+    wait_loaded(&mut app);
+    app.wait_for("text:网络面板").unwrap();
+    assert!(
+        app.press("text:网络面板").is_err(),
+        "the feature's name in the top bar still takes presses"
+    );
+    assert!(!app.screen().matches("label:IT 项目信息").unwrap());
+    assert!(!app.screen().matches("label:功能列表").unwrap());
+
     app.press("text:关于").unwrap();
     app.wait_for("text:作者：lyon").unwrap();
     app.wait_for("text:QQ群：318082789").unwrap();
     app.press("text:关闭").unwrap();
     app.wait_for(START).unwrap();
-    app.press("label:IT 项目信息").unwrap();
-    app.wait_for("text:作者：lyon").unwrap();
-    app.press("text:关闭").unwrap();
-    app.wait_for(START).unwrap();
+}
+
+/// The menu icon opens a drawer on the left: as wide as 30% of the
+/// viewport, against the left edge and the full height, whatever the
+/// window's width; it shows the project's mark and the current feature
+/// selected. Escape closes it.
+#[test]
+fn the_menu_opens_a_drawer_a_third_of_the_viewport_wide() {
+    let mut app = start_app();
+    wait_loaded(&mut app);
+    for (width, height) in [(360.0, 800.0), (760.0, 900.0), (1280.0, 900.0)] {
+        app.set_viewport(Size::new(px(width), px(height))).unwrap();
+        app.wait(Duration::from_millis(150)).unwrap();
+        app.press("label:打开菜单").unwrap();
+        app.wait_for("label:导航侧边栏").unwrap();
+        // Let it finish sliding in.
+        app.wait(Duration::from_millis(500)).unwrap();
+        let panel = app
+            .screen()
+            .layout("label:导航侧边栏")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        let (left, top) = (panel.left().0, panel.top().0);
+        let (right, bottom) = (panel.right().0, panel.bottom().0);
+        assert!(
+            left.abs() <= 1.0 && top.abs() <= 1.0,
+            "{width} px: the drawer starts at {left}, {top}"
+        );
+        assert!(
+            (right - width * 0.3).abs() <= 1.0,
+            "{width} px: the drawer is {} pt wide, not 30%",
+            right - left
+        );
+        assert!(
+            (bottom - height).abs() <= 1.0,
+            "{width} px: the drawer ends at {bottom} in a {height} pt viewport"
+        );
+        app.wait_for("label:IT").unwrap();
+        assert!(app.screen().selected("label:网络面板").unwrap());
+        app.press_key("escape").unwrap();
+        app.wait_for_gone("label:导航侧边栏", Duration::from_secs(2))
+            .unwrap();
+    }
+}
+
+/// While the drawer is open its backdrop covers the page: a control under
+/// it cannot be pressed, and a press on the backdrop, right where that
+/// control is, only closes the drawer. The control keeps its value and no
+/// dialog opens.
+#[test]
+fn a_press_on_the_backdrop_closes_the_drawer_and_reaches_nothing_under_it() {
+    let mut app = start_app();
+    wait_loaded(&mut app);
+    let (width, height) = (800.0, 1000.0);
+    app.set_viewport(Size::new(px(width), px(height))).unwrap();
+    app.wait(Duration::from_millis(150)).unwrap();
+    let toggle = "label:保持后台运行";
+    let before = app.screen().accessibility_state(toggle).unwrap().checked;
+    app.press("label:打开菜单").unwrap();
+    app.wait_for("label:导航侧边栏").unwrap();
+    app.wait(Duration::from_millis(500)).unwrap();
+
+    // The control under the backdrop is covered: the press never reaches it.
+    let error = app.press(toggle).unwrap_err();
+    assert!(error.contains("covered"), "{error}");
+    assert_eq!(
+        app.screen().accessibility_state(toggle).unwrap().checked,
+        before
+    );
+
+    // On the backdrop, over that control's own spot: the drawer closes.
+    let backdrop = backdrop_view(&app, width, height);
+    let over = app
+        .screen()
+        .layout(toggle)
+        .unwrap()
+        .unwrap()
+        .bounds
+        .center();
+    app.press_at(&backdrop, point(over.x, over.y)).unwrap();
+    app.wait_for_gone("label:导航侧边栏", Duration::from_secs(2))
+        .unwrap();
+    assert_eq!(
+        app.screen().accessibility_state(toggle).unwrap().checked,
+        before
+    );
+    assert!(!app.shows("保持后台运行已更新"));
+    let texts = app.screen().texts();
+    assert!(
+        texts
+            .iter()
+            .all(|text| !text.starts_with("当前选中：") && *text != "作者：lyon"),
+        "a dialog opened through the backdrop: {texts:?}"
+    );
+}
+
+/// Choosing "网络面板" in the drawer closes it; the top bar names it and
+/// the page below is the network panel, still usable.
+#[test]
+fn choosing_a_feature_closes_the_drawer_and_names_it_in_the_top_bar() {
+    let mut app = start_app();
+    wait_loaded(&mut app);
+    app.press("label:打开菜单").unwrap();
+    app.wait_for("label:网络面板").unwrap();
+    app.press("label:网络面板").unwrap();
+    app.wait_for_gone("label:导航侧边栏", Duration::from_secs(2))
+        .unwrap();
+    app.wait_for("text:网络面板").unwrap();
+    wait_enabled(&mut app, START);
+    let texts = app.screen().texts();
+    assert!(
+        texts.iter().all(|text| !text.starts_with("当前选中：")),
+        "a dialog opened along the way: {texts:?}"
+    );
+}
+
+/// The selector of the drawer's backdrop: the view under its modal root
+/// that covers the whole `width` × `height` viewport (the panel itself is
+/// only 30% of it).
+fn backdrop_view(app: &TestApp, width: f32, height: f32) -> String {
+    let nodes = app.screen().layout_nodes();
+    let modal = nodes
+        .iter()
+        .find(|node| node.kind == ViewKind::Modal)
+        .expect("the drawer presents a modal");
+    let covers = |node: &LayoutNode| {
+        (node.bounds.size.width.0 - width).abs() <= 1.0
+            && (node.bounds.size.height.0 - height).abs() <= 1.0
+    };
+    nodes
+        .iter()
+        .filter(|node| node.parent == modal.id && covers(node))
+        .map(|node| format!("view:{}", node.id))
+        .next()
+        .expect("the backdrop covers the viewport")
 }
 
 #[test]
@@ -101,19 +244,12 @@ fn save_is_disabled_without_valid_results() {
     assert!(!app.screen().enabled("text:删除所有记录").unwrap());
 }
 
-/// Every single-choice control opens a dialog that names the current value,
-/// and only choosing an option there changes anything.
+/// The address and record selectors open a dialog that names the current
+/// value, and only choosing an option there changes anything.
 #[test]
 fn selection_dialogs_show_the_current_value_and_only_change_it_on_choice() {
     let mut app = start_app();
     wait_loaded(&mut app);
-
-    // The function selector.
-    app.press("label:功能列表").unwrap();
-    app.wait_for("text:当前选中：网络面板").unwrap();
-    app.press("text:关闭").unwrap();
-    app.wait_for_gone("text:当前选中：网络面板", Duration::from_secs(2))
-        .unwrap();
 
     // The address: closing keeps Cloudflare, so does Escape.
     app.press("label:测速地址").unwrap();
